@@ -245,7 +245,8 @@ final class PromptBuilder
             '- key_evidence 与 suspected_causes 的每一项都必须包含非空字符串数组字段 "evidence_ids"。',
             '- "evidence_ids" 中的每一个 ID 必须严格来自下方「可引用确定性证据列表」中的 id，严禁自创 ID。',
             $stackRule,
-            '- 文本中出现的所有 ms / % / TPS 数值必须与所引用 evidence_ids 的实测值一致（误差 < 15%），严禁编造数字或引用不存在的栈编号。',
+            '- 文本中出现的所有 ms / % / TPS 数值必须与所引用 evidence_ids 的实测值一致（绝对误差 < 0.15），严禁编造数字或引用不存在的栈编号。',
+            '- 【Swap / iowait / 宿主防误伤硬约束】systemStatistics.memory.swap.used 往往反映整台物理宿主机或 Linux 内核对冷内存页的正常回收，spark 报告不包含宿主机实时 iowait、磁盘换页速率(si/so)或该进程的真实换页统计。在缺少 iowait、换页速率、主线程 I/O 阻塞或异常长 GC 停顿等交叉实证前，严禁仅凭 swap.used > 0 就把 Swap 归为主要原因、严禁将其排为高优先级修复项(P1)，也严禁推断或指责服务商/宿主机内存超开。',
             '- suspected_causes[*].confidence 最高只允许为 "medium" 或 "low"。',
             '- severity 与 one_sentence_summary 须与规则层确定性结论保持一致。',
         ]);

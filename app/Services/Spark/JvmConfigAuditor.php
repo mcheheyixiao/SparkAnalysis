@@ -176,12 +176,12 @@ final class JvmConfigAuditor
                 'systemMemory',
                 'swap.used',
                 "{$swapUsedMB}MB",
-                '接近 0MB',
-                'warn',
-                'medium',
-                '系统存在明显 Swap 交换分区占用',
-                "当前已使用 Swap {$swapUsedMB}MB，一旦 JVM 堆或元空间页被换出磁盘，GC 与主线程会出现数百毫秒停顿。",
-                '降低 -Xmx 或释放同机其他进程内存占用，尽量避免 MC 服务端进入 Swap。'
+                '结合 iowait 与换页速率(si/so)综合判断',
+                'info',
+                'low',
+                '宿主机存在 Swap 占用记录（需结合 iowait 判断）',
+                "系统报告 Swap 已用 {$swapUsedMB}MB。Linux 在多容器或长运行宿主机上将冷内存页移入 Swap 属正常内核行为；spark 报告不包含 iowait 与实时换页速率(si/so)，仅凭该值不能证明当前 MC 服务端受 Swap 影响或宿主机超开。",
+                '不要仅因 swap.used 非零就判断宿主机超开或内存不足；仅当同时观测到高 iowait、频繁换页(vmstat si/so > 0)或异常长 GC 停顿时，再排查物理内存余量与 Swap 影响。'
             );
         }
 
