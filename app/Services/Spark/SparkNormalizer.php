@@ -11,6 +11,32 @@ final class SparkNormalizer
     private const MAX_INDEXED_NODES = 20000;
     private const MAX_UI_TREE_NODES = 1200;
 
+    private const GENERIC_SOURCES = [
+        'minecraft',
+        'forge',
+        'neoforge',
+        'fabric',
+        'paper',
+        'spigot',
+        'java',
+        'library',
+        'unknown',
+    ];
+
+    private const LOADER_SOURCES = [
+        'forge',
+        'neoforge',
+        'fabric',
+        'paper',
+        'spigot',
+        'bukkit',
+        'purpur',
+        'sponge',
+        'quilt',
+    ];
+
+    private const MIXIN_METHOD_PATTERN = '/^(?:handler|redirect|modifyArg|modifyArgs|modifyVariable|modifyConstant|modifyReturnValue|modifyExpressionValue|modifyReceiver|wrapOperation|wrapMethod|wrapWithCondition|localvar|overwrite)\$[a-z0-9]{4,8}\$([a-z0-9_.-]+?)\$/i';
+
     private const IDLE_METHOD_PREFIXES = [
         'jdk.internal.misc.Unsafe.park',
         'sun.misc.Unsafe.park',
@@ -76,13 +102,15 @@ final class SparkNormalizer
         $normalizedSystemStats = $this->normalizeSystemStatistics($systemStats, $cpu, $provenance);
         $parsedConfigs = $this->normalizeServerConfigurations($serverConfigs);
 
+        $platformType = (string) ($platformMetadata['type'] ?? 'unknown');
         $profiler = $this->normalizeProfiler(
             $rawData,
             $metadata,
             $resolvedType,
             $windows,
             $provenance,
-            $limitations
+            $limitations,
+            $platformType
         );
 
         $heap = null;
@@ -414,10 +442,8 @@ final class SparkNormalizer
         $p95 = $this->toFloatOrNull($last1m['percentile95'] ?? $last5m['percentile95'] ?? $mspt['percentile95'] ?? $mspt['p95'] ?? null);
         $min = $this->toFloatOrNull($last1m['min'] ?? $last5m['min'] ?? $mspt['min'] ?? null);
 
-        $maxCandidates = array_filter([
+        $sampleMaxCandidates = array_filter([
             $this->toFloatOrNull($last1m['max'] ?? null),
-            $this->toFloatOrNull($last5m['max'] ?? null),
-            $this->toFloatOrNull($mspt['max'] ?? null),
         ], static fn (?float $v): bool => $v !== null);
 
         $winMedians = [];
@@ -426,11 +452,14 @@ final class SparkNormalizer
                 $winMedians[] = $win['msptMedian'];
             }
             if ($win['msptMax'] !== null) {
-                $maxCandidates[] = $win['msptMax'];
+                $sampleMaxCandidates[] = $win['msptMax'];
             }
         }
 
-        $max = $maxCandidates !== [] ? max($maxCandidates) : null;
+        // 优先取采样窗口内峰值，避免采样前 5 分钟的历史峰值污染当前采样结果
+        $sampleMax = $sampleMaxCandidates !== [] ? max($sampleMaxCandidates) : null;
+        $historicalMax5m = $this->toFloatOrNull($last5m['max'] ?? null);
+        $max = $sampleMax ?? $historicalMax5m ?? $this->toFloatOrNull($mspt['max'] ?? null);
         $windowMedianMean = $winMedians !== [] ? round(array_sum($winMedians) / count($winMedians), 4) : null;
 
         if ($mean !== null || $median !== null || $max !== null) {
@@ -447,6 +476,8 @@ final class SparkNormalizer
             'median' => $median !== null ? round($median, 4) : null,
             'p95' => $p95 !== null ? round($p95, 4) : null,
             'max' => $max !== null ? round($max, 4) : null,
+            'sampleMax' => $sampleMax !== null ? round($sampleMax, 4) : null,
+            'historicalMax5m' => $historicalMax5m !== null ? round($historicalMax5m, 4) : null,
             'min' => $min !== null ? round($min, 4) : null,
             'windowMedianMean' => $windowMedianMean,
             'last1m' => $last1m !== [] ? $last1m : null,
@@ -980,7 +1011,8 @@ final class SparkNormalizer
         string $reportType,
         array $windows,
         array &$provenance,
-        array &$limitations
+        array &$limitations,
+        string $platformType = 'unknown'
     ): array {
         $rawMode = $metadata['samplerMode'] ?? $rawData['samplerMode'] ?? null;
         $mode = match (true) {
@@ -1022,6 +1054,7 @@ final class SparkNormalizer
             return [
                 'mode' => $mode,
                 'engine' => $engine,
+                'primaryThreadRole' => $platformType === 'client' ? 'render' : 'main',
                 'aggregation' => [
                     'type' => $aggType,
                     'threadGrouper' => $aggRaw['threadGrouper'] ?? null,
@@ -1035,6 +1068,9 @@ final class SparkNormalizer
                 'topSelfMethods' => [],
                 'topInclusiveMethods' => [],
                 'sources' => [],
+                'sourceBreakdown' => [],
+                'renderSummary' => null,
+                'serverSummary' => null,
                 'declaredSources' => $declaredSources,
             ];
         }
@@ -1045,9 +1081,8 @@ final class SparkNormalizer
 
         $threadsRaw = is_array($rawData['threads'] ?? null) ? $rawData['threads'] : [];
         $threads = [];
-        $mainThreadSources = [];
-        $mainTopSelf = [];
-        $mainTopInclusive = [];
+        $renderThread = null;
+        $serverMainThread = null;
 
         foreach ($threadsRaw as $threadRaw) {
             if (!is_array($threadRaw)) {
@@ -1060,7 +1095,8 @@ final class SparkNormalizer
                 $windows,
                 $methodSources,
                 $lineSources,
-                $classSources
+                $classSources,
+                $platformType
             );
             $threads[] = $normalizedThread;
 
@@ -1068,18 +1104,35 @@ final class SparkNormalizer
                 $limitations[] = "线程 {$normalizedThread['name']} 调用树存在无效引用、循环或超深分支（>128层），部分分支已截断。";
             }
 
-            if ($normalizedThread['type'] === 'main' && $mainTopSelf === []) {
-                $mainTopSelf = $normalizedThread['topSelfMethods'];
-                $mainTopInclusive = $normalizedThread['topInclusiveMethods'];
-                $mainThreadSources = $normalizedThread['treeIncomplete'] ? [] : $normalizedThread['sources'];
+            if ($normalizedThread['type'] === 'render' && $renderThread === null) {
+                $renderThread = $normalizedThread;
+            } elseif ($normalizedThread['type'] === 'main' && $serverMainThread === null) {
+                $serverMainThread = $normalizedThread;
             }
         }
 
-        if ($mainTopSelf === [] && $threads !== []) {
-            $mainTopSelf = $threads[0]['topSelfMethods'];
-            $mainTopInclusive = $threads[0]['topInclusiveMethods'];
-            $mainThreadSources = $threads[0]['treeIncomplete'] ? [] : $threads[0]['sources'];
+        if ($platformType === 'client') {
+            $primaryThreadRole = $renderThread !== null ? 'render' : 'main';
+            if ($renderThread !== null && $renderThread['topSelfMethods'] !== []) {
+                $primaryThread = $renderThread;
+            } elseif ($serverMainThread !== null && $serverMainThread['topSelfMethods'] !== []) {
+                $primaryThread = $serverMainThread;
+            } else {
+                $primaryThread = $renderThread ?? $serverMainThread ?? ($threads[0] ?? null);
+            }
+            $renderSummary = $renderThread !== null ? $this->buildThreadSummary($renderThread) : null;
+            $serverSummary = $serverMainThread !== null ? $this->buildThreadSummary($serverMainThread) : null;
+        } else {
+            $primaryThreadRole = 'main';
+            $primaryThread = $serverMainThread ?? ($threads[0] ?? null);
+            $renderSummary = null;
+            $serverSummary = null;
         }
+
+        $mainTopSelf = $primaryThread !== null ? $primaryThread['topSelfMethods'] : [];
+        $mainTopInclusive = $primaryThread !== null ? $primaryThread['topInclusiveMethods'] : [];
+        $mainThreadSources = ($primaryThread !== null && !$primaryThread['treeIncomplete']) ? $primaryThread['sources'] : [];
+        $mainThreadSourceBreakdown = ($primaryThread !== null && !$primaryThread['treeIncomplete']) ? $primaryThread['sourceBreakdown'] : [];
 
         $provenance['profiler'] = [
             'unit' => $mode === 'allocation' ? 'bytes' : 'ms',
@@ -1088,9 +1141,10 @@ final class SparkNormalizer
             'estimated' => false,
         ];
 
-        return [
+        $result = [
             'mode' => $mode,
             'engine' => $engine,
+            'primaryThreadRole' => $primaryThreadRole,
             'aggregation' => [
                 'type' => $aggType,
                 'threadGrouper' => $aggRaw['threadGrouper'] ?? null,
@@ -1104,8 +1158,16 @@ final class SparkNormalizer
             'topSelfMethods' => $mainTopSelf,
             'topInclusiveMethods' => $mainTopInclusive,
             'sources' => $mainThreadSources,
+            'sourceBreakdown' => $mainThreadSourceBreakdown,
             'declaredSources' => $declaredSources,
         ];
+
+        if ($platformType === 'client') {
+            $result['renderSummary'] = $renderSummary;
+            $result['serverSummary'] = $serverSummary;
+        }
+
+        return $result;
     }
 
     /**
@@ -1123,12 +1185,20 @@ final class SparkNormalizer
         array $windows,
         array $methodSources,
         array $lineSources,
-        array $classSources
+        array $classSources,
+        string $platformType = 'unknown'
     ): array {
         $threadName = (string) ($threadRaw['name'] ?? 'Unknown thread');
-        $isMain = preg_match('/^(Server thread|Render thread|main)$/i', $threadName) === 1
-            || str_contains(strtolower($threadName), 'server thread');
-        $threadType = $isMain ? 'main' : 'worker';
+        $lowerName = strtolower($threadName);
+        if (preg_match('/^Render thread$/i', $threadName) === 1) {
+            $threadType = 'render';
+        } elseif (preg_match('/^Server thread$/i', $threadName) === 1 || str_contains($lowerName, 'server thread')) {
+            $threadType = 'main';
+        } elseif (preg_match('/^main$/i', $threadName) === 1) {
+            $threadType = $platformType === 'client' ? 'render' : 'main';
+        } else {
+            $threadType = 'worker';
+        }
 
         $windowCount = count($windows);
         $pool = is_array($threadRaw['children'] ?? null) ? array_values($threadRaw['children']) : [];
@@ -1209,6 +1279,7 @@ final class SparkNormalizer
         $flatNodes = [];
         $indexTruncated = false;
         $sourceSelfSums = [];
+        $nodePathFrames = [];
 
         $walk = function (
             array $rawNode,
@@ -1216,7 +1287,8 @@ final class SparkNormalizer
             ?int $parentId,
             int $depth,
             array $activePoolIndices,
-            array $callPath
+            array $callPath,
+            array $pathFrames
         ) use (
             &$walk,
             &$nextId,
@@ -1224,11 +1296,13 @@ final class SparkNormalizer
             &$indexTruncated,
             &$treeIncomplete,
             &$sourceSelfSums,
+            &$nodePathFrames,
             $pool,
             $usesRefPool,
             $windowCount,
             $threadTimes,
             $threadTotalValue,
+            $threadType,
             $mode,
             $effectiveTicks,
             $methodSources,
@@ -1269,6 +1343,14 @@ final class SparkNormalizer
             $totalPercent = $threadTotalValue > 0.0 ? round(($totalValue / $threadTotalValue) * 100.0, 2) : 0.0;
 
             $currentPath = array_merge($callPath, [$fullName]);
+            $currentPathFrames = array_merge($pathFrames, [[
+                'className' => $className,
+                'methodName' => $methodName,
+                'fullName' => $fullName,
+                'shortName' => $this->formatShortMethodName($className, $methodName, $fullName),
+                'source' => $source,
+                'totalPercent' => $totalPercent,
+            ]]);
 
             // 收集直接子节点（同时兼容 childrenRefs 池与内联 children）
             $childSpecs = [];
@@ -1305,7 +1387,7 @@ final class SparkNormalizer
             $directCallees = [];
 
             foreach ($childSpecs as $cSpec) {
-                $res = $walk($cSpec['node'], $cSpec['poolIdx'], $nodeId, $depth + 1, $nextActive, $currentPath);
+                $res = $walk($cSpec['node'], $cSpec['poolIdx'], $nodeId, $depth + 1, $nextActive, $currentPath, $currentPathFrames);
                 if ($res['treeNode'] === null) {
                     continue;
                 }
@@ -1326,12 +1408,10 @@ final class SparkNormalizer
             $selfValue = max(0.0, $totalValue - $childrenTotalValue);
             $selfPercent = $threadTotalValue > 0.0 ? round(($selfValue / $threadTotalValue) * 100.0, 2) : 0.0;
 
-            $msPerTick = ($mode !== 'allocation' && $effectiveTicks > 0)
-                ? round($totalValue / $effectiveTicks, 4)
-                : null;
-            $selfMsPerTick = ($mode !== 'allocation' && $effectiveTicks > 0)
-                ? round($selfValue / $effectiveTicks, 4)
-                : null;
+            // 仅对服务端主线程折算 msPerTick，避免用 TPS tick 数误算渲染线程耗时
+            $canCalcMsPerTick = $threadType === 'main' && $mode !== 'allocation' && $effectiveTicks > 0;
+            $msPerTick = $canCalcMsPerTick ? round($totalValue / $effectiveTicks, 4) : null;
+            $selfMsPerTick = $canCalcMsPerTick ? round($selfValue / $effectiveTicks, 4) : null;
 
             $windowWeights = [];
             if ($windowCount > 0 && count($nodeTimes) === $windowCount) {
@@ -1348,6 +1428,7 @@ final class SparkNormalizer
                 }
             }
 
+            $isIdle = $this->isIdleMethod($fullName);
             if ($source !== 'unknown' && $selfPercent > 0.0) {
                 $sourceSelfSums[$source] = ($sourceSelfSums[$source] ?? 0.0) + $selfPercent;
             }
@@ -1375,7 +1456,7 @@ final class SparkNormalizer
                 'selfValue' => round($selfValue, 3),
                 'msPerTick' => $msPerTick,
                 'selfMsPerTick' => $selfMsPerTick,
-                'isIdle' => $this->isIdleMethod($fullName),
+                'isIdle' => $isIdle,
                 'callPath' => $currentPath,
                 'callees' => $topCallees,
                 'omittedCallees' => $omittedCallees,
@@ -1384,6 +1465,9 @@ final class SparkNormalizer
 
             if (count($flatNodes) < self::MAX_INDEXED_NODES) {
                 $flatNodes[] = $nodeRecord;
+                if (!$isIdle && $selfPercent > 0.0) {
+                    $nodePathFrames[$nodeId] = $currentPathFrames;
+                }
             } else {
                 $indexTruncated = true;
             }
@@ -1418,7 +1502,7 @@ final class SparkNormalizer
 
         $rawTrees = [];
         foreach ($rootSpecs as $spec) {
-            $res = $walk($spec['node'], $spec['poolIdx'], null, 0, [], []);
+            $res = $walk($spec['node'], $spec['poolIdx'], null, 0, [], [], []);
             if ($res['treeNode'] !== null) {
                 $rawTrees[] = $res['treeNode'];
             }
@@ -1432,6 +1516,11 @@ final class SparkNormalizer
         ));
         usort($nonIdleNodes, static fn (array $a, array $b): int => [$b['selfPercent'], $b['totalPercent']] <=> [$a['selfPercent'], $a['totalPercent']]);
         $topSelfMethods = array_slice($nonIdleNodes, 0, 30);
+        foreach ($topSelfMethods as &$topMethod) {
+            $frames = $nodePathFrames[$topMethod['id']] ?? [];
+            $topMethod['attributionPath'] = $this->buildAttributionPath($frames, (float) $topMethod['selfPercent']);
+        }
+        unset($topMethod);
 
         $inclusiveSorted = $flatNodes;
         usort($inclusiveSorted, static fn (array $a, array $b): int => [$b['totalPercent'], $b['selfPercent']] <=> [$a['totalPercent'], $a['selfPercent']]);
@@ -1442,7 +1531,9 @@ final class SparkNormalizer
         $minPercentForTree = $totalTreeNodes > self::MAX_UI_TREE_NODES ? 0.1 : 0.0;
         $prunedTree = $this->pruneInteractiveTree($rawTrees, $minPercentForTree, 0);
 
-        $sourceMetrics = $treeIncomplete ? [] : $this->computeTreeSourceMetrics($rawTrees, $sourceSelfSums);
+        $computedSources = $treeIncomplete
+            ? ['sources' => [], 'sourceBreakdown' => []]
+            : $this->computeTreeSourceMetrics($rawTrees, $sourceSelfSums, $nonIdleNodes);
 
         return [
             'name' => $threadName,
@@ -1456,20 +1547,21 @@ final class SparkNormalizer
             'topSelfMethods' => $topSelfMethods,
             'topInclusiveMethods' => $topInclusiveMethods,
             'topMethods' => $topInclusiveMethods,
-            'sources' => $sourceMetrics,
+            'sources' => $computedSources['sources'],
+            'sourceBreakdown' => $computedSources['sourceBreakdown'],
             'nodes' => $flatNodes,
             'tree' => $prunedTree,
         ];
     }
 
     /**
-     * 严格按 ClassSourceLookup 优先级解析节点来源：methodSources -> lineSources -> classSources -> 包名兜底。
+     * 严格按优先级解析节点来源：非通用 methodSources/lineSources -> Mixin 合成方法归因 -> 通用映射兜底 -> classSources -> explicit -> 包名兜底。
      *
      * @param array<string, mixed> $rawNode
      * @param array<string, string> $methodSources
      * @param array<string, string> $lineSources
      * @param array<string, string> $classSources
-     * @return array{0: string, 1: 'mapping'|'explicit'|'package'}
+     * @return array{0: string, 1: 'mapping'|'mixin'|'explicit'|'package'}
      */
     private function resolveNodeSource(
         array $rawNode,
@@ -1481,6 +1573,8 @@ final class SparkNormalizer
         array $lineSources,
         array $classSources
     ): array {
+        $mappingFallback = null;
+
         if ($className !== '' && $methodName !== '') {
             $methodKeys = [
                 "{$className};{$methodName};{$descriptor}",
@@ -1488,7 +1582,12 @@ final class SparkNormalizer
             ];
             foreach ($methodKeys as $mKey) {
                 if (isset($methodSources[$mKey]) && is_string($methodSources[$mKey]) && trim($methodSources[$mKey]) !== '') {
-                    return [trim($methodSources[$mKey]), 'mapping'];
+                    $src = trim($methodSources[$mKey]);
+                    if (!$this->isGenericSource($src)) {
+                        return [$src, 'mapping'];
+                    }
+                    $mappingFallback = [$src, 'mapping'];
+                    break;
                 }
             }
         }
@@ -1496,8 +1595,22 @@ final class SparkNormalizer
         if ($className !== '' && $lineNumber !== null && $lineNumber > 0) {
             $lKey = "{$className};{$lineNumber}";
             if (isset($lineSources[$lKey]) && is_string($lineSources[$lKey]) && trim($lineSources[$lKey]) !== '') {
-                return [trim($lineSources[$lKey]), 'mapping'];
+                $src = trim($lineSources[$lKey]);
+                if (!$this->isGenericSource($src)) {
+                    return [$src, 'mapping'];
+                }
+                $mappingFallback ??= [$src, 'mapping'];
             }
+        }
+
+        // classSources 常将宿主类标为原版或宿主模组，Mixin 合成方法优先归因至注入方 modid
+        $mixinMod = $this->inferSourceFromMixinMethod($methodName);
+        if ($mixinMod !== null) {
+            return [$mixinMod, 'mixin'];
+        }
+
+        if ($mappingFallback !== null) {
+            return $mappingFallback;
         }
 
         if ($className !== '' && isset($classSources[$className]) && is_string($classSources[$className]) && trim($classSources[$className]) !== '') {
@@ -1509,6 +1622,26 @@ final class SparkNormalizer
         }
 
         return [$this->inferSourceFromPackage($className), 'package'];
+    }
+
+    private function isGenericSource(string $source): bool
+    {
+        return in_array(strtolower(trim($source)), self::GENERIC_SOURCES, true);
+    }
+
+    private function inferSourceFromMixinMethod(string $methodName): ?string
+    {
+        if ($methodName === '') {
+            return null;
+        }
+        if (preg_match(self::MIXIN_METHOD_PATTERN, $methodName, $matches) !== 1) {
+            return null;
+        }
+        $modid = strtolower(trim($matches[1]));
+        if ($modid === '' || ctype_digit($modid)) {
+            return null;
+        }
+        return $modid;
     }
 
     private function inferSourceFromPackage(string $className): string
@@ -1549,6 +1682,8 @@ final class SparkNormalizer
             || str_starts_with($lower, 'it.unimi.')
             || str_starts_with($lower, 'com.google.')
             || str_starts_with($lower, 'org.apache.')
+            || str_starts_with($lower, 'org.lwjgl.')
+            || str_starts_with($lower, 'org.joml.')
         ) {
             return 'library';
         }
@@ -1614,13 +1749,14 @@ final class SparkNormalizer
     }
 
     /**
-     * 去除同来源祖先重叠后计算每个来源在线程中的覆盖占比。
+     * 去除同来源祖先重叠后计算每个来源在线程中的覆盖占比与富信息分解。
      *
      * @param list<array<string, mixed>> $roots
      * @param array<string, float> $sourceSelfSums
-     * @return list<array<string, mixed>>
+     * @param list<array<string, mixed>> $nonIdleNodes
+     * @return array{sources: list<array<string, mixed>>, sourceBreakdown: list<array<string, mixed>>}
      */
-    private function computeTreeSourceMetrics(array $roots, array $sourceSelfSums): array
+    private function computeTreeSourceMetrics(array $roots, array $sourceSelfSums, array $nonIdleNodes): array
     {
         $sourceTotal = [];
 
@@ -1640,18 +1776,209 @@ final class SparkNormalizer
             $dfs($root, []);
         }
 
+        $methodsBySource = [];
+        foreach ($nonIdleNodes as $node) {
+            $src = (string) ($node['source'] ?? 'unknown');
+            if ($src === 'unknown') {
+                continue;
+            }
+            $shortName = $this->formatShortMethodName(
+                (string) ($node['className'] ?? ''),
+                (string) ($node['methodName'] ?? ''),
+                (string) ($node['name'] ?? 'unknown')
+            );
+            $methodsBySource[$src][$shortName] = ($methodsBySource[$src][$shortName] ?? 0.0) + (float) ($node['selfPercent'] ?? 0.0);
+        }
+
         $allNames = array_unique(array_merge(array_keys($sourceTotal), array_keys($sourceSelfSums)));
-        $list = [];
+        $sources = [];
+        $sourceBreakdown = [];
+
         foreach ($allNames as $name) {
-            $list[] = [
+            $inclusivePct = round($sourceTotal[$name] ?? 0.0, 2);
+            $selfPct = round($sourceSelfSums[$name] ?? 0.0, 2);
+
+            $sources[] = [
                 'name' => $name,
-                'totalPercent' => round($sourceTotal[$name] ?? 0.0, 2),
-                'selfPercent' => round($sourceSelfSums[$name] ?? 0.0, 2),
+                'totalPercent' => $inclusivePct,
+                'selfPercent' => $selfPct,
+            ];
+
+            $methodMap = $methodsBySource[$name] ?? [];
+            arsort($methodMap);
+            $topMethods = [];
+            foreach (array_slice($methodMap, 0, 3, true) as $mName => $mSelf) {
+                $topMethods[] = [
+                    'name' => $mName,
+                    'selfPercent' => round((float) $mSelf, 2),
+                ];
+            }
+
+            $sourceBreakdown[] = [
+                'source' => $name,
+                'name' => $name,
+                'category' => $this->classifySourceCategory($name),
+                'inclusivePercent' => $inclusivePct,
+                'totalPercent' => $inclusivePct,
+                'selfPercent' => $selfPct,
+                'topMethods' => $topMethods,
             ];
         }
 
-        usort($list, static fn (array $a, array $b): int => [$b['selfPercent'], $b['totalPercent']] <=> [$a['selfPercent'], $a['totalPercent']]);
-        return $list;
+        usort($sources, static fn (array $a, array $b): int => [$b['selfPercent'], $b['totalPercent']] <=> [$a['selfPercent'], $a['totalPercent']]);
+        usort($sourceBreakdown, static fn (array $a, array $b): int => [$b['selfPercent'], $b['inclusivePercent']] <=> [$a['selfPercent'], $a['inclusivePercent']]);
+
+        return [
+            'sources' => $sources,
+            'sourceBreakdown' => $sourceBreakdown,
+        ];
+    }
+
+    private function classifySourceCategory(string $source): string
+    {
+        $lower = strtolower(trim($source));
+        if ($lower === 'minecraft') {
+            return 'vanilla';
+        }
+        if (in_array($lower, self::LOADER_SOURCES, true)) {
+            return 'loader';
+        }
+        if ($lower === 'java' || $lower === 'jvm') {
+            return 'jvm';
+        }
+        if ($lower === 'library') {
+            return 'library';
+        }
+        if ($lower === 'unknown' || $lower === '') {
+            return 'unknown';
+        }
+        return 'mod_or_plugin';
+    }
+
+    /**
+     * @param array<string, mixed> $thread
+     * @return array<string, mixed>
+     */
+    private function buildThreadSummary(array $thread): array
+    {
+        $incomplete = !empty($thread['treeIncomplete']);
+        return [
+            'name' => $thread['name'],
+            'totalValue' => $thread['totalValue'],
+            'topSelfMethods' => $thread['topSelfMethods'] ?? [],
+            'sources' => $incomplete ? [] : ($thread['sources'] ?? []),
+            'sourceBreakdown' => $incomplete ? [] : ($thread['sourceBreakdown'] ?? []),
+        ];
+    }
+
+    /**
+     * @param list<array{className: string, methodName: string, fullName: string, shortName: string, source: string, totalPercent: float}> $frames
+     */
+    private function buildAttributionPath(array $frames, float $selfPercent): string
+    {
+        if ($frames === []) {
+            return '';
+        }
+
+        $target = $frames[count($frames) - 1];
+        $ancestors = array_slice($frames, 0, -1);
+
+        $filtered = [];
+        foreach ($ancestors as $frame) {
+            if ($this->isBoilerplateFrame($frame['className'], $frame['methodName'])) {
+                continue;
+            }
+            // 折叠与终点同名的紧邻重载/递归调用帧，避免路径末尾重复
+            if ($frame['shortName'] === $target['shortName']) {
+                continue;
+            }
+            $filtered[] = $frame;
+        }
+
+        $selectedUpstream = [];
+        $count = count($filtered);
+        if ($count <= 3) {
+            $selectedUpstream = $filtered;
+        } else {
+            $pickedIndices = [];
+            $entryIdx = 0;
+            foreach ($filtered as $idx => $f) {
+                if ($f['totalPercent'] < 99.5 || !$this->isGenericSource($f['source'])) {
+                    $entryIdx = $idx;
+                    break;
+                }
+            }
+            $pickedIndices[$entryIdx] = true;
+
+            $prevSource = $filtered[$entryIdx]['source'];
+            for ($i = $entryIdx + 1; $i < $count - 1; $i++) {
+                if (count($pickedIndices) >= 2) {
+                    break;
+                }
+                $curSource = $filtered[$i]['source'];
+                if ($curSource !== $prevSource && !$this->isGenericSource($curSource)) {
+                    $pickedIndices[$i] = true;
+                }
+                $prevSource = $curSource;
+            }
+
+            $pickedIndices[$count - 1] = true;
+
+            // 若仍不足 3 个上游帧，从紧邻热点的上层补足
+            for ($i = $count - 2; $i >= 0 && count($pickedIndices) < 3; $i--) {
+                $pickedIndices[$i] = true;
+            }
+
+            ksort($pickedIndices);
+            $indices = array_slice(array_keys($pickedIndices), 0, 3);
+            foreach ($indices as $idx) {
+                $selectedUpstream[] = $filtered[$idx];
+            }
+        }
+
+        $parts = [];
+        foreach ($selectedUpstream as $frame) {
+            $parts[] = sprintf('%s (%.1f%%)', $frame['shortName'], $frame['totalPercent']);
+        }
+        $parts[] = sprintf('%s (%.1f%%)', $target['shortName'], $selfPercent);
+
+        return implode(' -> ', $parts);
+    }
+
+    private function isBoilerplateFrame(string $className, string $methodName): bool
+    {
+        $lowerClass = strtolower($className);
+        foreach (['java.', 'javax.', 'jdk.', 'sun.', 'com.sun.'] as $prefix) {
+            if (str_starts_with($lowerClass, $prefix)) {
+                return true;
+            }
+        }
+        if (str_contains($className, '$$Lambda') || str_starts_with(strtolower($methodName), 'lambda$')) {
+            return true;
+        }
+        if (
+            str_contains($lowerClass, 'reflect.')
+            || str_contains($lowerClass, 'methodaccessor')
+            || str_contains($lowerClass, 'directmethodhandleaccessor')
+        ) {
+            return true;
+        }
+        return false;
+    }
+
+    private function formatShortMethodName(string $className, string $methodName, string $fullName): string
+    {
+        if ($className === '') {
+            return $fullName;
+        }
+        $cleanClass = $className;
+        $lambdaPos = strpos($cleanClass, '$$Lambda');
+        if ($lambdaPos !== false) {
+            $cleanClass = substr($cleanClass, 0, $lambdaPos) . '$$Lambda';
+        }
+        $dotPos = strrpos($cleanClass, '.');
+        $shortClass = $dotPos !== false ? substr($cleanClass, $dotPos + 1) : $cleanClass;
+        return $methodName !== '' ? "{$shortClass}.{$methodName}" : $shortClass;
     }
 
     /**

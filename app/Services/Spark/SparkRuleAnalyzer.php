@@ -28,6 +28,7 @@ final class SparkRuleAnalyzer
     public function analyze(array $normalized): array
     {
         $reportType = (string) ($normalized['reportType'] ?? 'unknown');
+        $isClient = (($normalized['server']['platformType'] ?? '') === 'client');
         $health = is_array($normalized['health'] ?? null) ? $normalized['health'] : [];
         $tps = is_array($health['tps'] ?? null) ? $health['tps'] : [];
         $mspt = is_array($health['mspt'] ?? null) ? $health['mspt'] : [];
@@ -53,7 +54,9 @@ final class SparkRuleAnalyzer
         $msptMean = $this->toFloatOrNull($mspt['mean'] ?? null);
         $msptMedian = $this->toFloatOrNull($mspt['median'] ?? null);
         $msptP95 = $this->toFloatOrNull($mspt['p95'] ?? null);
-        $msptMax = $this->toFloatOrNull($mspt['max'] ?? null);
+        $msptSampleMax = $this->toFloatOrNull($mspt['sampleMax'] ?? null) ?? $this->toFloatOrNull($mspt['max'] ?? null);
+        $msptHistoricalMax5m = $this->toFloatOrNull($mspt['historicalMax5m'] ?? null);
+        $msptMax = $msptSampleMax;
 
         $runtimeState = $this->classifyRuntimeState($effectiveTps, $msptMean, $msptP95, $msptMax);
 
@@ -72,15 +75,15 @@ final class SparkRuleAnalyzer
             $evidence[] = [
                 'id' => 'ev-tps',
                 'category' => 'health',
-                'title' => sprintf('服务端 TPS 为 %.2f', $effectiveTps),
+                'title' => sprintf('%s TPS 为 %.2f', $isClient ? '客户端集成服务端' : '服务端', $effectiveTps),
                 'metric' => 'tps',
                 'value' => round($effectiveTps, 2),
                 'unit' => 'tps',
                 'timeScope' => 'rolling',
                 'confidence' => 'high',
                 'detail' => $tpsMean !== null
-                    ? sprintf('当前/最近 TPS %.2f，均值 %.2f（满分 20.0）。', $effectiveTps, $tpsMean)
-                    : sprintf('当前 TPS %.2f（满分 20.0）。', $effectiveTps),
+                    ? sprintf('当前/最近 TPS %.2f，均值 %.2f（满分 20.0）%s。', $effectiveTps, $tpsMean, $isClient ? '；仅反映本地集成服务端逻辑帧率，渲染掉帧请结合渲染线程热点排查' : '')
+                    : sprintf('当前 TPS %.2f（满分 20.0）%s。', $effectiveTps, $isClient ? '；仅反映本地集成服务端逻辑帧率' : ''),
                 'rawPath' => 'health.tps',
             ];
         }
@@ -105,7 +108,8 @@ final class SparkRuleAnalyzer
                 'id' => 'ev-mspt',
                 'category' => 'health',
                 'title' => sprintf(
-                    'MSPT 均值 %s ms，峰值 %s ms',
+                    '%sMSPT 均值 %s ms，峰值 %s ms',
+                    $isClient ? '集成服务端 ' : '',
                     $msptMean !== null ? number_format($msptMean, 2) : '未知',
                     $msptMax !== null ? number_format($msptMax, 2) : '未知'
                 ),
@@ -125,86 +129,168 @@ final class SparkRuleAnalyzer
             ];
         }
 
-        // 2. 全树 topSelfMethods 主线程热点分析（彻底避免仅看 topMethods 前 30 漏报深层热点）
-        $mainThread = $this->findMainThread($profiler);
-        $topSelfMethods = is_array($mainThread['topSelfMethods'] ?? null)
-            ? $mainThread['topSelfMethods']
-            : (is_array($profiler['topSelfMethods'] ?? null) ? $profiler['topSelfMethods'] : []);
-
-        $hotSourceCandidates = [];
-        $hasPluginOrModHotspot = false;
-
-        foreach (array_slice($topSelfMethods, 0, 8) as $idx => $method) {
-            if (!is_array($method)) {
-                continue;
-            }
-            $selfPct = (float) ($method['selfPercent'] ?? 0.0);
-            $totalPct = (float) ($method['totalPercent'] ?? $method['percent'] ?? 0.0);
-            $name = (string) ($method['name'] ?? 'unknown');
-            $source = (string) ($method['source'] ?? 'unknown');
-            $sourceKind = (string) ($method['sourceKind'] ?? 'package');
-
-            if ($selfPct < 2.0) {
-                continue;
-            }
-
-            $isSpecificSource = !in_array($source, ['minecraft', 'java', 'library', 'paper', 'spigot', 'forge', 'neoforge', 'fabric', 'unknown'], true);
-            if ($isSpecificSource) {
-                $hasPluginOrModHotspot = true;
-                $hotSourceCandidates[$source] = ($hotSourceCandidates[$source] ?? 0.0) + $selfPct;
-            }
-
-            $confidence = $selfPct >= 10.0 ? 'high' : ($selfPct >= 4.0 ? 'medium' : 'low');
-            if ($selfPct >= 25.0) {
-                $severity = $this->elevateSeverity($severity, 'high');
-            } elseif ($selfPct >= 10.0) {
-                $severity = $this->elevateSeverity($severity, 'medium');
-            }
-
-            $evId = 'ev-thread-self-' . ($idx + 1);
-            $callPathStr = is_array($method['callPath'] ?? null)
-                ? implode(' -> ', array_slice($method['callPath'], -4))
-                : $name;
-
+        if ($msptHistoricalMax5m !== null && $msptHistoricalMax5m >= 100.0 && ($msptSampleMax === null || $msptSampleMax < 50.0)) {
             $evidence[] = [
-                'id' => $evId,
-                'category' => 'profiler',
-                'title' => sprintf('主线程热点 %s（自身占比 %.2f%%）', $name, $selfPct),
-                'metric' => 'selfPercent',
-                'value' => round($selfPct, 2),
-                'unit' => '%',
-                'timeScope' => 'sample',
-                'confidence' => $confidence,
-                'detail' => sprintf(
-                    '来源=%s(%s)，自身占比 %.2f%%，含子调用占比 %.2f%%%s，路径：%s。',
-                    $source,
-                    $sourceKind,
-                    $selfPct,
-                    $totalPct,
-                    isset($method['selfMsPerTick']) && $method['selfMsPerTick'] !== null
-                        ? sprintf('，自身耗时 %.3f ms/tick', (float) $method['selfMsPerTick'])
-                        : '',
-                    $callPathStr
+                'id' => 'ev-mspt-historical-5m',
+                'category' => 'health',
+                'level' => 'info',
+                'title' => sprintf(
+                    '采样前 5 分钟历史 MSPT 峰值 %.2f ms（本次采样最高 %.2f ms）',
+                    $msptHistoricalMax5m,
+                    $msptSampleMax ?? 0.0
                 ),
-                'rawPath' => 'profiler.topSelfMethods[' . $idx . ']',
+                'metric' => 'msptHistoricalMax5m',
+                'value' => round($msptHistoricalMax5m, 2),
+                'unit' => 'ms',
+                'timeScope' => 'rolling',
+                'confidence' => 'low',
+                'detail' => sprintf(
+                    '采样前 5 分钟历史峰值曾达 %.2f ms，但本次采样窗口最高仅 %.2f ms，属历史瞬时波动，不作为当前采样期尖刺依据。',
+                    $msptHistoricalMax5m,
+                    $msptSampleMax ?? 0.0
+                ),
+                'rawPath' => 'health.mspt.historicalMax5m',
             ];
-
-            if ($selfPct >= 5.0 || ($isSpecificSource && $selfPct >= 3.0)) {
-                $causeCategory = $this->inferCauseCategory($name, $source, $isSpecificSource);
-                $suspectedCauses[] = [
-                    'rank' => count($suspectedCauses) + 1,
-                    'name' => $isSpecificSource ? "来源 {$source} 主线程热点 ({$name})" : "主线程热点方法 {$name}",
-                    'category' => $causeCategory,
-                    'reason' => sprintf('主线程全树自身占比达 %.2f%%（含子调用 %.2f%%），属于直接执行热点。', $selfPct, $totalPct),
-                    'confidence' => $confidence,
-                    'evidenceIds' => [$evId],
-                    'how_to_verify' => '核对调用路径与对应配置/插件功能，并在调整后使用官方采样命令复测对比 selfPercent 变化。',
-                ];
-            }
         }
 
-        if ($reportType === 'sampler' && $topSelfMethods !== [] && !$hasPluginOrModHotspot) {
-            $limitations[] = '主线程全树热点方法均属于原版 Minecraft/Java/服务端基础框架，未发现特定插件或模组方法占据显著自身耗时；禁止仅凭插件列表猜测归因。';
+        // 2. 全树 topSelfMethods 线程热点与 sourceBreakdown 来源归因分析
+        $hotSourceCandidates = [];
+        $hasPluginOrModHotspot = false;
+        $coveredCauseSources = [];
+        $analyzedAnySelfMethods = false;
+
+        if ($isClient) {
+            $renderThread = $this->findThreadByType($profiler, 'render');
+            $renderMethods = is_array($renderThread['topSelfMethods'] ?? null)
+                ? $renderThread['topSelfMethods']
+                : (is_array($profiler['renderSummary']['topSelfMethods'] ?? null) ? $profiler['renderSummary']['topSelfMethods'] : []);
+
+            $serverThread = $this->findThreadByType($profiler, 'main');
+            $serverMethods = is_array($serverThread['topSelfMethods'] ?? null)
+                ? $serverThread['topSelfMethods']
+                : (is_array($profiler['serverSummary']['topSelfMethods'] ?? null) ? $profiler['serverSummary']['topSelfMethods'] : []);
+
+            if ($renderMethods === [] && $serverMethods === [] && is_array($profiler['topSelfMethods'] ?? null)) {
+                $renderMethods = $profiler['topSelfMethods'];
+            }
+
+            if ($renderMethods !== []) {
+                $analyzedAnySelfMethods = true;
+                $this->collectThreadHotspots(
+                    $renderMethods,
+                    'ev-thread-self-',
+                    '渲染线程热点',
+                    'profiler.topSelfMethods',
+                    true,
+                    true,
+                    6,
+                    $severity,
+                    $evidence,
+                    $suspectedCauses,
+                    $hotSourceCandidates,
+                    $hasPluginOrModHotspot,
+                    $coveredCauseSources
+                );
+            }
+
+            if ($serverMethods !== []) {
+                $analyzedAnySelfMethods = true;
+                $this->collectThreadHotspots(
+                    $serverMethods,
+                    'ev-thread-server-self-',
+                    '集成服务端线程热点',
+                    'profiler.serverSummary.topSelfMethods',
+                    true,
+                    false,
+                    4,
+                    $severity,
+                    $evidence,
+                    $suspectedCauses,
+                    $hotSourceCandidates,
+                    $hasPluginOrModHotspot,
+                    $coveredCauseSources
+                );
+            }
+
+            $renderBreakdown = is_array($renderThread['sourceBreakdown'] ?? null)
+                ? $renderThread['sourceBreakdown']
+                : (is_array($profiler['renderSummary']['sourceBreakdown'] ?? null)
+                    ? $profiler['renderSummary']['sourceBreakdown']
+                    : (is_array($profiler['sourceBreakdown'] ?? null) ? $profiler['sourceBreakdown'] : []));
+            $serverBreakdown = is_array($serverThread['sourceBreakdown'] ?? null)
+                ? $serverThread['sourceBreakdown']
+                : (is_array($profiler['serverSummary']['sourceBreakdown'] ?? null) ? $profiler['serverSummary']['sourceBreakdown'] : []);
+
+            $this->collectSourceBreakdownEvidence(
+                $renderBreakdown,
+                'ev-source-render-',
+                '渲染线程',
+                'profiler.sourceBreakdown',
+                true,
+                $evidence,
+                $suspectedCauses,
+                $hotSourceCandidates,
+                $hasPluginOrModHotspot,
+                $coveredCauseSources
+            );
+            $this->collectSourceBreakdownEvidence(
+                $serverBreakdown,
+                'ev-source-server-',
+                '集成服务端线程',
+                'profiler.serverSummary.sourceBreakdown',
+                true,
+                $evidence,
+                $suspectedCauses,
+                $hotSourceCandidates,
+                $hasPluginOrModHotspot,
+                $coveredCauseSources
+            );
+        } else {
+            $mainThread = $this->findMainThread($profiler);
+            $topSelfMethods = is_array($mainThread['topSelfMethods'] ?? null)
+                ? $mainThread['topSelfMethods']
+                : (is_array($profiler['topSelfMethods'] ?? null) ? $profiler['topSelfMethods'] : []);
+
+            if ($topSelfMethods !== []) {
+                $analyzedAnySelfMethods = true;
+                $this->collectThreadHotspots(
+                    $topSelfMethods,
+                    'ev-thread-self-',
+                    '主线程热点',
+                    'profiler.topSelfMethods',
+                    false,
+                    false,
+                    8,
+                    $severity,
+                    $evidence,
+                    $suspectedCauses,
+                    $hotSourceCandidates,
+                    $hasPluginOrModHotspot,
+                    $coveredCauseSources
+                );
+            }
+
+            $serverBreakdown = is_array($mainThread['sourceBreakdown'] ?? null)
+                ? $mainThread['sourceBreakdown']
+                : (is_array($profiler['sourceBreakdown'] ?? null) ? $profiler['sourceBreakdown'] : []);
+            $this->collectSourceBreakdownEvidence(
+                $serverBreakdown,
+                'ev-source-',
+                '主线程',
+                'profiler.sourceBreakdown',
+                false,
+                $evidence,
+                $suspectedCauses,
+                $hotSourceCandidates,
+                $hasPluginOrModHotspot,
+                $coveredCauseSources
+            );
+        }
+
+        if ($reportType === 'sampler' && $analyzedAnySelfMethods && !$hasPluginOrModHotspot) {
+            $limitations[] = $isClient
+                ? '渲染线程与集成服务端热点方法均属于原版 Minecraft/Java/加载器基础框架，未发现特定模组占据显著自身耗时；禁止仅凭模组列表猜测归因。'
+                : '主线程全树热点方法均属于原版 Minecraft/Java/服务端基础框架，未发现特定插件或模组方法占据显著自身耗时；禁止仅凭插件列表猜测归因。';
         }
 
         // 3. GC 双口径与暂停频率分析
@@ -657,17 +743,258 @@ final class SparkRuleAnalyzer
     }
 
     /**
+     * @param list<array<string, mixed>> $methods
+     * @param list<array<string, mixed>> $evidence
+     * @param list<array<string, mixed>> $suspectedCauses
+     * @param array<string, float> $hotSourceCandidates
+     * @param array<string, true> $coveredCauseSources
+     */
+    private function collectThreadHotspots(
+        array $methods,
+        string $evPrefix,
+        string $roleLabel,
+        string $rawPathPrefix,
+        bool $isClient,
+        bool $isRenderThread,
+        int $limit,
+        string &$severity,
+        array &$evidence,
+        array &$suspectedCauses,
+        array &$hotSourceCandidates,
+        bool &$hasPluginOrModHotspot,
+        array &$coveredCauseSources
+    ): void {
+        foreach (array_slice($methods, 0, $limit) as $idx => $method) {
+            if (!is_array($method)) {
+                continue;
+            }
+            $selfPct = (float) ($method['selfPercent'] ?? 0.0);
+            $totalPct = (float) ($method['totalPercent'] ?? $method['percent'] ?? 0.0);
+            $name = (string) ($method['name'] ?? 'unknown');
+            $source = (string) ($method['source'] ?? 'unknown');
+            $sourceKind = (string) ($method['sourceKind'] ?? 'package');
+
+            if ($selfPct < 2.0) {
+                continue;
+            }
+
+            $isSpecificSource = !$this->isGenericSource($source);
+            if ($isSpecificSource) {
+                $hasPluginOrModHotspot = true;
+                $hotSourceCandidates[$source] = ($hotSourceCandidates[$source] ?? 0.0) + $selfPct;
+            }
+
+            $confidence = $selfPct >= 10.0 ? 'high' : ($selfPct >= 4.0 ? 'medium' : 'low');
+            if ($isRenderThread) {
+                // 渲染线程持续满载绘制，阈值高于服务端主线程以免正常满帧误报 medium
+                if ($selfPct >= 30.0) {
+                    $severity = $this->elevateSeverity($severity, 'high');
+                } elseif ($selfPct >= 18.0) {
+                    $severity = $this->elevateSeverity($severity, 'medium');
+                } elseif ($selfPct >= 8.0) {
+                    $severity = $this->elevateSeverity($severity, 'low');
+                }
+            } else {
+                if ($selfPct >= 25.0) {
+                    $severity = $this->elevateSeverity($severity, 'high');
+                } elseif ($selfPct >= 10.0) {
+                    $severity = $this->elevateSeverity($severity, 'medium');
+                }
+            }
+
+            $evId = $evPrefix . ($idx + 1);
+            $attributionPath = trim((string) ($method['attributionPath'] ?? ''));
+            $callPathStr = $attributionPath !== ''
+                ? $attributionPath
+                : (is_array($method['callPath'] ?? null)
+                    ? implode(' -> ', array_slice($method['callPath'], -4))
+                    : $name);
+
+            $evidence[] = [
+                'id' => $evId,
+                'category' => 'profiler',
+                'title' => sprintf('%s %s（自身占比 %.2f%%）', $roleLabel, $name, $selfPct),
+                'metric' => 'selfPercent',
+                'value' => round($selfPct, 2),
+                'unit' => '%',
+                'timeScope' => 'sample',
+                'confidence' => $confidence,
+                'detail' => sprintf(
+                    '来源=%s(%s)，自身占比 %.2f%%，含子调用占比 %.2f%%%s，归因路径：%s。',
+                    $source,
+                    $sourceKind,
+                    $selfPct,
+                    $totalPct,
+                    isset($method['selfMsPerTick']) && $method['selfMsPerTick'] !== null
+                        ? sprintf('，自身耗时 %.3f ms/tick', (float) $method['selfMsPerTick'])
+                        : '',
+                    $callPathStr
+                ),
+                'rawPath' => "{$rawPathPrefix}[{$idx}]",
+            ];
+
+            if ($selfPct >= 5.0 || ($isSpecificSource && $selfPct >= 3.0)) {
+                $causeCategory = $this->inferCauseCategory($name, $source, $isSpecificSource, $isClient);
+                if ($isSpecificSource) {
+                    $coveredCauseSources[strtolower($source)] = true;
+                }
+                $threadScope = $isRenderThread ? '渲染线程' : ($isClient ? '集成服务端线程' : '主线程');
+                $suspectedCauses[] = [
+                    'rank' => count($suspectedCauses) + 1,
+                    'name' => $isSpecificSource ? "来源 {$source} {$threadScope}热点 ({$name})" : "{$threadScope}热点方法 {$name}",
+                    'category' => $causeCategory,
+                    'reason' => sprintf(
+                        '%s全树自身占比达 %.2f%%（含子调用 %.2f%%）%s。',
+                        $threadScope,
+                        $selfPct,
+                        $totalPct,
+                        $attributionPath !== '' ? "，归因链：{$attributionPath}" : '，属于直接执行热点'
+                    ),
+                    'confidence' => $confidence,
+                    'evidenceIds' => [$evId],
+                    'how_to_verify' => $isClient
+                        ? '核对调用归因链及对应模组/光影渲染设置，调整后在相同场景重新采样对比 selfPercent 变化。'
+                        : '核对调用路径与对应配置/插件功能，并在调整后使用官方采样命令复测对比 selfPercent 变化。',
+                ];
+            }
+        }
+    }
+
+    /**
+     * @param list<array<string, mixed>> $breakdown
+     * @param list<array<string, mixed>> $evidence
+     * @param list<array<string, mixed>> $suspectedCauses
+     * @param array<string, float> $hotSourceCandidates
+     * @param array<string, true> $coveredCauseSources
+     */
+    private function collectSourceBreakdownEvidence(
+        array $breakdown,
+        string $evPrefix,
+        string $threadLabel,
+        string $rawPathPrefix,
+        bool $isClient,
+        array &$evidence,
+        array &$suspectedCauses,
+        array &$hotSourceCandidates,
+        bool &$hasPluginOrModHotspot,
+        array &$coveredCauseSources
+    ): void {
+        $count = 0;
+        foreach ($breakdown as $idx => $item) {
+            if (!is_array($item) || ($item['category'] ?? '') !== 'mod_or_plugin') {
+                continue;
+            }
+            $srcName = trim((string) ($item['source'] ?? $item['name'] ?? ''));
+            if ($srcName === '') {
+                continue;
+            }
+            $selfPct = (float) ($item['selfPercent'] ?? 0.0);
+            $inclusivePct = (float) ($item['inclusivePercent'] ?? $item['totalPercent'] ?? 0.0);
+            if ($selfPct < 3.0 && $inclusivePct < 10.0) {
+                continue;
+            }
+
+            $hasPluginOrModHotspot = true;
+            $hotSourceCandidates[$srcName] = max($hotSourceCandidates[$srcName] ?? 0.0, $selfPct);
+
+            $topMethods = is_array($item['topMethods'] ?? null) ? $item['topMethods'] : [];
+            $methodParts = [];
+            foreach (array_slice($topMethods, 0, 3) as $m) {
+                if (is_array($m) && isset($m['name'])) {
+                    $methodParts[] = sprintf('%s (%.2f%%)', (string) $m['name'], (float) ($m['selfPercent'] ?? 0.0));
+                }
+            }
+            $methodsStr = $methodParts !== [] ? implode('、', $methodParts) : '分散于多个调用栈';
+
+            $slug = preg_replace('/[^a-z0-9_-]/i', '_', strtolower($srcName)) ?: (string) $idx;
+            $evId = $evPrefix . $slug;
+            $confidence = ($selfPct >= 8.0 || $inclusivePct >= 30.0) ? 'high' : (($selfPct >= 3.0 || $inclusivePct >= 15.0) ? 'medium' : 'low');
+
+            $evidence[] = [
+                'id' => $evId,
+                'category' => 'profiler',
+                'title' => sprintf('%s来源聚合 %s（自耗时 %.2f%%，含子调用 %.2f%%）', $threadLabel, $srcName, $selfPct, $inclusivePct),
+                'metric' => 'sourceBreakdown',
+                'value' => round($selfPct > 0.0 ? $selfPct : $inclusivePct, 2),
+                'unit' => '%',
+                'timeScope' => 'sample',
+                'confidence' => $confidence,
+                'detail' => sprintf(
+                    '线程=%s，来源=%s，自身累计占比 %.2f%%，含子调用去重占比 %.2f%%，代表自耗时方法：%s。',
+                    $threadLabel,
+                    $srcName,
+                    $selfPct,
+                    $inclusivePct,
+                    $methodsStr
+                ),
+                'rawPath' => "{$rawPathPrefix}[{$idx}]",
+            ];
+
+            $lowerSrc = strtolower($srcName);
+            if (!isset($coveredCauseSources[$lowerSrc]) && ($selfPct >= 4.0 || $inclusivePct >= 20.0)) {
+                $coveredCauseSources[$lowerSrc] = true;
+                $suspectedCauses[] = [
+                    'rank' => count($suspectedCauses) + 1,
+                    'name' => "来源 {$srcName} 在{$threadLabel}累计开销较高",
+                    'category' => $isClient ? '模组' : '插件',
+                    'reason' => sprintf(
+                        '按全树聚合统计，%s 在%s自身累计占比 %.2f%%（含子调用 %.2f%%），主要集中在 %s。',
+                        $srcName,
+                        $threadLabel,
+                        $selfPct,
+                        $inclusivePct,
+                        $methodsStr
+                    ),
+                    'confidence' => $confidence === 'high' ? 'medium' : $confidence,
+                    'evidenceIds' => [$evId],
+                    'how_to_verify' => $isClient
+                        ? "在相同测试场景对比调整或临时关闭 {$srcName} 相关功能后的采样结果，观察 selfPercent 与帧率变化。"
+                        : "核查 {$srcName} 相关任务或配置，并在低峰期复测对比 selfPercent 与 MSPT 变化。",
+                ];
+            }
+
+            $count++;
+            if ($count >= 5) {
+                break;
+            }
+        }
+    }
+
+    private function isGenericSource(string $source): bool
+    {
+        return in_array(
+            strtolower(trim($source)),
+            ['minecraft', 'java', 'library', 'paper', 'spigot', 'forge', 'neoforge', 'fabric', 'bukkit', 'purpur', 'unknown'],
+            true
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $profiler
+     * @return array<string, mixed>
+     */
+    private function findThreadByType(array $profiler, string $type): array
+    {
+        $threads = is_array($profiler['threads'] ?? null) ? $profiler['threads'] : [];
+        foreach ($threads as $thread) {
+            if (is_array($thread) && ($thread['type'] ?? '') === $type) {
+                return $thread;
+            }
+        }
+        return [];
+    }
+
+    /**
      * @param array<string, mixed> $profiler
      * @return array<string, mixed>
      */
     private function findMainThread(array $profiler): array
     {
-        $threads = is_array($profiler['threads'] ?? null) ? $profiler['threads'] : [];
-        foreach ($threads as $thread) {
-            if (is_array($thread) && ($thread['type'] ?? '') === 'main') {
-                return $thread;
-            }
+        $main = $this->findThreadByType($profiler, 'main');
+        if ($main !== []) {
+            return $main;
         }
+        $threads = is_array($profiler['threads'] ?? null) ? $profiler['threads'] : [];
         return is_array($threads[0] ?? null) ? $threads[0] : [];
     }
 
@@ -685,7 +1012,7 @@ final class SparkRuleAnalyzer
         return 'normal';
     }
 
-    private function inferCauseCategory(string $methodName, string $source, bool $isSpecificSource): string
+    private function inferCauseCategory(string $methodName, string $source, bool $isSpecificSource, bool $isClient = false): string
     {
         $lower = strtolower($methodName);
         if (str_contains($lower, 'entity') || str_contains($lower, 'pathfinder') || str_contains($lower, 'mob')) {
@@ -704,7 +1031,7 @@ final class SparkRuleAnalyzer
             return '网络';
         }
         if ($isSpecificSource) {
-            return '插件';
+            return $isClient ? '模组' : '插件';
         }
         return '未知';
     }
