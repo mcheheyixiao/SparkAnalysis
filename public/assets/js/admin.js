@@ -4,7 +4,7 @@
   function adminFetch(url, options) {
     return window.SparkApp.apiFetch(url, options).catch(function (err) {
       if (err && err.status === 401 && window.location.pathname !== '/admin/login') {
-        window.location.href = '/admin/login';
+        window.location.replace('/admin/login');
       }
       throw err;
     });
@@ -18,7 +18,7 @@
         .catch(function () {})
         .finally(function () {
           window.SparkApp.setCsrfToken('');
-          window.location.href = '/admin/login';
+          window.location.replace('/admin/login');
         });
     });
   }
@@ -51,7 +51,7 @@
         if (data && data.csrfToken) {
           window.SparkApp.setCsrfToken(data.csrfToken);
         }
-        window.location.href = '/admin';
+        window.location.replace('/admin');
       }).catch(function (err) {
         if (errEl) errEl.textContent = err.message || '登录失败';
         if (submitBtn) {
@@ -733,4 +733,9 @@
   }
 
   document.addEventListener('DOMContentLoaded', initAdmin);
+  window.addEventListener('pageshow', function (e) {
+    if (e.persisted && window.location.pathname !== '/admin/login') {
+      window.location.reload();
+    }
+  });
 })(window, document);

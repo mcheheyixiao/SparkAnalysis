@@ -208,7 +208,7 @@
       if (!recentBox) return;
       var items = getRecentReports();
       if (!items.length) {
-        recentBox.innerHTML = '<div class="empty-tip">暂无本地分析记录。提交一条 Spark 链接后会自动记录在此处，方便随时回看或复测对比。</div>';
+        recentBox.innerHTML = '<div class="empty-tip">还没有查过任何报告，提交链接后会自动保存在这里。</div>';
         return;
       }
       recentBox.innerHTML = items.map(function (it) {
@@ -233,7 +233,7 @@
       clearBtn.addEventListener('click', function () {
         clearRecentReports();
         renderHistory();
-        toast('已清空本地分析历史');
+        toast('已清空记录');
       });
     }
 

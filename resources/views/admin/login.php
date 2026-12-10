@@ -30,7 +30,7 @@ $pageTitle = isset($title) && is_string($title) ? $title : '管理后台登录';
   <main class="login-shell">
     <div class="mc-card login-card">
       <h1 class="card-title" style="font-size:20px; margin-bottom:6px;">管理员登录</h1>
-      <p class="card-sub" style="margin-bottom:18px;">使用数据库管理员账号登录工作台（HttpOnly JWT + CSRF 双重防护）。</p>
+      <p class="card-sub" style="margin-bottom:18px;">请输入管理员账号和密码。</p>
 
       <form id="admin-login-form" novalidate>
         <div class="form-field" style="margin-bottom:14px;">

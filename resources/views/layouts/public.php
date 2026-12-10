@@ -20,20 +20,15 @@ $nav = isset($activeNav) && is_string($activeNav) ? $activeNav : '';
       <a class="brand" href="/">
         <img class="brand-cube" src="/assets/img/logo.svg" width="32" height="32" alt="Spark AI" />
         <div>
-          <div class="brand-title">SPARK AI <span class="brand-pill">WORKBENCH</span></div>
-          <div class="brand-sub">Minecraft 服务器性能诊断工作台</div>
+          <div class="brand-title">SPARK AI</div>
+          <div class="brand-sub">Minecraft 服务器性能分析</div>
         </div>
       </a>
 
       <nav class="main-nav" aria-label="主导航">
-        <a class="nav-link <?= $nav === 'home' ? 'is-active' : '' ?>" href="/">首页分析</a>
-        <a class="nav-link <?= $nav === 'compare' ? 'is-active' : '' ?>" href="/compare">优化对比</a>
-        <a class="nav-link" href="/admin">管理后台</a>
+        <a class="nav-link <?= $nav === 'home' ? 'is-active' : '' ?>" href="/">首页</a>
+        <a class="nav-link <?= $nav === 'compare' ? 'is-active' : '' ?>" href="/compare">报告对比</a>
       </nav>
-
-      <div class="bar-actions">
-        <a class="mc-btn mc-btn-secondary mc-btn-sm" href="/compare">复测对比</a>
-      </div>
     </div>
     <div class="grass-pixel-strip"></div>
   </header>
@@ -44,8 +39,8 @@ $nav = isset($activeNav) && is_string($activeNav) ? $activeNav : '';
 
   <footer class="mc-footer">
     <div class="footer-inner">
-      <span>Spark AI Analyzer · 严格对齐官方 <code>lucko/spark</code> 采样协议与 JVM 审计规则</span>
-      <span>仅限受信任的 <code>https://spark.lucko.me/*</code> 报告链接</span>
+      <span>Spark AI</span>
+      <span>仅支持 <code>https://spark.lucko.me/*</code> 公开报告链接</span>
     </div>
   </footer>
 

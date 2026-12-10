@@ -79,7 +79,7 @@
       finished = true;
       clearInterval(pollTimer);
       if (eventSource) eventSource.close();
-      updateProgress({ stage: 'completed', progress: 100, message: '分析完成，正在跳转报告工作台...' });
+      updateProgress({ stage: 'completed', progress: 100, message: '分析完成，正在打开报告...' });
       setTimeout(function () {
         window.location.href = '/report/' + encodeURIComponent(reportId);
       }, 450);
@@ -144,7 +144,7 @@
       return;
     }
 
-    appendLog('正在连接实时分析流 /api/public/reports/' + reportId + '/stream ...');
+    appendLog('正在连接分析服务...');
     eventSource = new window.EventSource('/api/public/reports/' + encodeURIComponent(reportId) + '/stream');
 
     eventSource.addEventListener('progress', function (e) {

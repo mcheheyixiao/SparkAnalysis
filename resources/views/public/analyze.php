@@ -8,7 +8,7 @@ $id = isset($reportId) ? (string) $reportId : '';
 <div id="analyze-root" class="mc-card analyze-card" data-report-id="<?= $e($id) ?>">
   <div class="block-head">
     <div>
-      <h1 class="card-title">正在实时诊断 Spark 性能报告</h1>
+      <h1 class="card-title">正在分析报告</h1>
       <p class="card-sub">报告 ID：<code><?= $e($id) ?></code></p>
     </div>
     <a class="mc-btn mc-btn-secondary mc-btn-sm" href="/">返回首页</a>
@@ -16,19 +16,19 @@ $id = isset($reportId) ? (string) $reportId : '';
 
   <div id="sse-progress-panel" class="sse-panel">
     <div class="sse-head">
-      <span id="sse-stage-label">等待连接实时分析流水线...</span>
+      <span id="sse-stage-label">正在连接服务端...</span>
       <strong id="sse-progress-pct">0%</strong>
     </div>
     <div class="sse-bar-track">
       <div id="sse-progress-fill" class="sse-bar-fill"></div>
     </div>
     <div class="sse-steps">
-      <span data-sse-step="1">1. 拉取报告</span>
-      <span data-sse-step="2">2. 结构解析</span>
-      <span data-sse-step="3">3. 规则与JVM审计</span>
-      <span data-sse-step="4">4. 装配证据链</span>
-      <span data-sse-step="5">5. AI 严格校对</span>
-      <span data-sse-step="6">6. 生成报告</span>
+      <span data-sse-step="1">拉取数据</span>
+      <span data-sse-step="2">解析指标</span>
+      <span data-sse-step="3">规则排查</span>
+      <span data-sse-step="4">整理信息</span>
+      <span data-sse-step="5">AI 解读</span>
+      <span data-sse-step="6">生成报告</span>
     </div>
     <div id="sse-log-list" class="sse-logs"></div>
   </div>
