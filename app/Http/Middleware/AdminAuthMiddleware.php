@@ -14,11 +14,11 @@ final class AdminAuthMiddleware
 {
     public const COOKIE_NAME = 'spark_admin_token';
 
-    private Database $db;
+    private ?Database $db;
 
     public function __construct(?Database $db = null)
     {
-        $this->db = $db ?? Database::getInstance();
+        $this->db = $db;
     }
 
     public function handle(Request $request, callable $next): Response
@@ -34,7 +34,8 @@ final class AdminAuthMiddleware
             throw new AppException('UNAUTHORIZED', '登录凭证无效', $request->requestId());
         }
 
-        $user = $this->db->fetchOne(
+        $db = $this->db ??= Database::getInstance();
+        $user = $db->fetchOne(
             'SELECT id, username, role, enabled FROM admin_users WHERE id = ? LIMIT 1',
             [$userId]
         );
