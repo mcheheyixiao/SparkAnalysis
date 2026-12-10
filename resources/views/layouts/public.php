@@ -35,12 +35,24 @@ $nav = isset($activeNav) && is_string($activeNav) ? $activeNav : '';
 
   <main class="page-container">
     <?= $content ?? '' ?>
+
+    <section class="mc-card promo-banner" aria-label="服务器推荐">
+      <div class="promo-content">
+        <div class="promo-title">🌍 稳定不超开的联机服务器</div>
+        <div class="promo-desc">数百整合包自动部署，顷刻间完成开服 · 专业技术全天在线，保障游戏优质体验</div>
+      </div>
+      <a class="mc-btn mc-btn-primary promo-cta" href="https://started.ink/" target="_blank" rel="noopener noreferrer">点击详情</a>
+    </section>
   </main>
 
   <footer class="mc-footer">
     <div class="footer-inner">
-      <span>Spark AI</span>
-      <span>仅支持 <code>https://spark.lucko.me/*</code> 公开报告链接</span>
+      <span>Spark AI · 仅支持 <code>https://spark.lucko.me/*</code> 公开报告链接</span>
+      <span class="footer-beian">
+        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">浙ICP备2023024426号</a>
+        <span class="footer-sep">|</span>
+        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">浙B1-20253947</a>
+      </span>
     </div>
   </footer>
 

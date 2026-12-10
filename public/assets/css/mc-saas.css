@@ -524,6 +524,43 @@ code {
   flex-wrap: wrap;
   gap: 10px;
 }
+.footer-beian {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.footer-beian a {
+  color: #c5c8c5;
+  text-decoration: none;
+}
+.footer-beian a:hover {
+  color: #ffffff;
+  text-decoration: underline;
+}
+.footer-sep { color: #555959; }
+
+.promo-banner {
+  max-width: 960px;
+  margin: 20px auto 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-left: 5px solid var(--grass);
+}
+.promo-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--text-main);
+  margin-bottom: 4px;
+}
+.promo-desc {
+  font-size: 13px;
+  color: var(--text-sub);
+  line-height: 1.6;
+}
+.promo-cta { flex-shrink: 0; }
 
 .mc-toast {
   position: fixed; bottom: 24px; right: 24px; z-index: 90;
@@ -542,6 +579,7 @@ code {
 @media (max-width: 820px) {
   .bar-inner { flex-wrap: wrap; }
   .steps-3-grid, .compare-grid, .compare-selector-grid { grid-template-columns: 1fr; }
+  .promo-banner { flex-direction: column; align-items: flex-start; }
   .kpi-grid-6 { grid-template-columns: repeat(2, 1fr); }
   .sse-steps { grid-template-columns: repeat(3, 1fr); }
   .tree-head-cols, .tree-metrics { grid-template-columns: 60px 46px 46px 58px; }
