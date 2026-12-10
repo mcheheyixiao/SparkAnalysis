@@ -138,16 +138,27 @@ try {
     if ($request->wantsJson()) {
         $response = Response::fromException($e, $requestId, $debug);
     } else {
-        $response = Response::html(
-            sprintf(
-                '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>%d %s</title></head><body style="font-family:system-ui,sans-serif;max-width:640px;margin:3rem auto;padding:0 1rem;"><h1>%d</h1><p>%s</p><p><a href="/">返回首页</a></p></body></html>',
-                $e->httpStatus,
-                View::e($e->errorCode),
-                $e->httpStatus,
-                View::e($e->getMessage())
-            ),
-            $e->httpStatus
-        );
+        try {
+            $html = (new View())->render('public/404', [
+                'title' => $e->httpStatus === 404 ? '页面不存在' : '请求错误',
+                'statusCode' => $e->httpStatus,
+                'errorCode' => $e->errorCode,
+                'message' => $e->getMessage(),
+                'activeNav' => '',
+            ]);
+            $response = Response::html($html, $e->httpStatus);
+        } catch (Throwable) {
+            $response = Response::html(
+                sprintf(
+                    '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>%d %s</title></head><body style="font-family:system-ui,sans-serif;max-width:640px;margin:3rem auto;padding:0 1rem;"><h1>%d</h1><p>%s</p><p><a href="/">返回首页</a></p></body></html>',
+                    $e->httpStatus,
+                    View::e($e->errorCode),
+                    $e->httpStatus,
+                    View::e($e->getMessage())
+                ),
+                $e->httpStatus
+            );
+        }
     }
 } catch (Throwable $e) {
     try {

@@ -22,6 +22,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/login', '管理后台登录', [
             'title' => '管理后台登录',
+            'activeAdmin' => 'login',
         ]);
     }
 
@@ -29,6 +30,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/dashboard', '后台仪表盘', [
             'title' => '后台仪表盘',
+            'activeAdmin' => 'dashboard',
         ]);
     }
 
@@ -36,6 +38,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/reports', '报告管理', [
             'title' => '报告管理',
+            'activeAdmin' => 'reports',
         ]);
     }
 
@@ -43,6 +46,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/report_detail', '报告详情（后台）', [
             'title' => '报告详情',
+            'activeAdmin' => 'reports',
             'reportId' => (string) $request->param('id', ''),
         ]);
     }
@@ -51,6 +55,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/ai', 'AI 模型配置', [
             'title' => 'AI 模型配置',
+            'activeAdmin' => 'ai',
         ]);
     }
 
@@ -58,6 +63,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/settings', '系统设置', [
             'title' => '系统设置',
+            'activeAdmin' => 'settings',
         ]);
     }
 
@@ -65,6 +71,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/prompts', 'Prompt 模板管理', [
             'title' => 'Prompt 模板管理',
+            'activeAdmin' => 'prompts',
         ]);
     }
 
@@ -72,6 +79,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/logs', '系统与审计日志', [
             'title' => '系统与审计日志',
+            'activeAdmin' => 'logs',
         ]);
     }
 
@@ -79,6 +87,7 @@ final class AdminPageController
     {
         return $this->renderOrFallback('admin/password', '修改管理员密码', [
             'title' => '修改管理员密码',
+            'activeAdmin' => 'password',
         ]);
     }
 

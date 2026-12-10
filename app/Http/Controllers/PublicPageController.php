@@ -21,7 +21,8 @@ final class PublicPageController
     public function home(Request $request): Response
     {
         return $this->renderOrFallback('public/home', 'Spark AI Analyzer - 首页', [
-            'title' => 'Spark AI Analyzer',
+            'title' => 'Spark AI Analyzer - Minecraft 服务器性能诊断工作台',
+            'activeNav' => 'home',
         ]);
     }
 
@@ -29,7 +30,8 @@ final class PublicPageController
     {
         $id = (string) $request->param('id', '');
         return $this->renderOrFallback('public/analyze', '正在分析 Spark 报告', [
-            'title' => '分析进度',
+            'title' => '实时分析进度',
+            'activeNav' => 'home',
             'reportId' => $id,
         ]);
     }
@@ -38,7 +40,8 @@ final class PublicPageController
     {
         $id = (string) $request->param('id', '');
         return $this->renderOrFallback('public/report', 'Spark 性能诊断报告', [
-            'title' => '诊断报告',
+            'title' => '诊断报告工作台',
+            'activeNav' => 'report',
             'reportId' => $id,
         ]);
     }
@@ -47,6 +50,7 @@ final class PublicPageController
     {
         return $this->renderOrFallback('public/compare', 'Spark 报告复测对比', [
             'title' => '同口径复测对比',
+            'activeNav' => 'compare',
             'before' => (string) $request->query('before', ''),
             'after' => (string) $request->query('after', ''),
         ]);
