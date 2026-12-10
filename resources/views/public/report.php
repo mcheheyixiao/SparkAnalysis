@@ -101,8 +101,8 @@ $id = isset($reportId) ? (string) $reportId : '';
 </div>
 
 <?php $view->section('scripts'); ?>
-<script src="/assets/js/markdown.js"></script>
-<script src="/assets/js/timeline-chart.js"></script>
-<script src="/assets/js/call-tree.js"></script>
-<script src="/assets/js/report-page.js"></script>
+<script src="<?= $e($asset('/assets/js/markdown.js')) ?>"></script>
+<script src="<?= $e($asset('/assets/js/timeline-chart.js')) ?>"></script>
+<script src="<?= $e($asset('/assets/js/call-tree.js')) ?>"></script>
+<script src="<?= $e($asset('/assets/js/report-page.js')) ?>"></script>
 <?php $view->endSection(); ?>

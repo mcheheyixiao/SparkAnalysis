@@ -348,10 +348,16 @@ code {
 .chart-toggles { display: flex; gap: 8px; flex-wrap: wrap; }
 .chart-toggle {
   display: inline-flex; align-items: center; gap: 6px;
-  background: var(--bg-soft); border: 1px solid var(--border-stone); color: var(--text-sub);
+  background: #eceae3; border: 1px dashed #c8c1b4; color: var(--text-dim); opacity: 0.65;
   padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: inherit;
+  transition: opacity 0.15s, border-color 0.15s, background 0.15s;
 }
-.chart-toggle.is-active { background: #ffffff; color: var(--text-main); border-color: #9e978b; }
+.chart-toggle .legend-block { opacity: 0.45; }
+.chart-toggle.is-active {
+  background: #ffffff; color: var(--text-main); border: 1.5px solid #5c574f; opacity: 1;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.08);
+}
+.chart-toggle.is-active .legend-block { opacity: 1; }
 .legend-block { width: 10px; height: 10px; display: inline-block; }
 .leg-red { background: var(--redstone); }
 .leg-gold { background: var(--gold); }
@@ -381,6 +387,11 @@ code {
 .dot-mspt-med { fill: var(--gold); }
 .dot-tps { fill: var(--emerald); }
 .dot-cpu { fill: var(--diamond); }
+.svg-val-label { font-size: 10px; font-weight: 700; font-family: Consolas, monospace; pointer-events: none; }
+.val-red { fill: var(--redstone); }
+.val-gold { fill: #9b6b00; }
+.val-green { fill: #15803d; }
+.val-blue { fill: var(--diamond); }
 
 .chart-tooltip {
   display: none; position: absolute; z-index: 10; pointer-events: none;
@@ -632,12 +643,14 @@ code {
 .mc-pill-tab.is-role-render { border-color: #9b72cf; }
 .mc-pill-tab.is-role-render.is-active { border-color: var(--amethyst); background: #faf5ff; }
 .mc-pill-tab.is-role-main { border-color: #6ab553; }
-.mc-pill-tab.is-idle-thread { opacity: 0.78; }
+.mc-pill-tab.is-idle-thread { opacity: 0.72; }
+.mc-pill-tab.is-profiler-thread { opacity: 0.85; border-style: dashed; }
 .thread-role-badge {
   font-style: normal; font-size: 10px; font-weight: 800; padding: 1px 5px; border: 1px solid;
 }
 .role-render { background: #f3ecff; border-color: #b78ef2; color: #5b21b6; }
 .role-main { background: #eaf7e6; border-color: #6ab553; color: #246113; }
+.role-profiler { background: #eef4fb; border-color: #9ec0e6; color: #1e4b85; }
 .role-idle { background: #efece4; border-color: #cdc6b9; color: var(--text-dim); }
 
 .hot-attr-box {

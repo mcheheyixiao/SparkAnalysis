@@ -1,5 +1,6 @@
 <?php
 /** @var callable(mixed): string $e */
+/** @var callable(string): string $asset */
 $pageTitle = isset($title) && is_string($title) ? $title : '管理后台登录';
 ?>
 <!DOCTYPE html>
@@ -9,8 +10,8 @@ $pageTitle = isset($title) && is_string($title) ? $title : '管理后台登录';
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title><?= $e($pageTitle) ?> · Spark AI Analyzer</title>
   <link rel="icon" type="image/svg+xml" href="/assets/img/favicon.svg" />
-  <link rel="stylesheet" href="/assets/css/mc-saas.css" />
-  <link rel="stylesheet" href="/assets/css/admin.css" />
+  <link rel="stylesheet" href="<?= $e($asset('/assets/css/mc-saas.css')) ?>" />
+  <link rel="stylesheet" href="<?= $e($asset('/assets/css/admin.css')) ?>" />
 </head>
 <body>
   <header class="mc-obsidian-bar">
@@ -50,7 +51,7 @@ $pageTitle = isset($title) && is_string($title) ? $title : '管理后台登录';
   </main>
 
   <div id="mc-toast" class="mc-toast" role="status" aria-live="polite"></div>
-  <script src="/assets/js/app.js"></script>
-  <script src="/assets/js/admin.js"></script>
+  <script src="<?= $e($asset('/assets/js/app.js')) ?>"></script>
+  <script src="<?= $e($asset('/assets/js/admin.js')) ?>"></script>
 </body>
 </html>

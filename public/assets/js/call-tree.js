@@ -70,18 +70,37 @@
     return false;
   }
 
-  function formatMetricValue(m, mode) {
+  function treeHasMsPerTick(nodes) {
+    if (!Array.isArray(nodes) || !nodes.length) return false;
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (!n) continue;
+      if (n.msPerTick !== null && n.msPerTick !== undefined) return true;
+      if (Array.isArray(n.children) && n.children.length) {
+        for (var j = 0; j < Math.min(n.children.length, 5); j++) {
+          var c = n.children[j];
+          if (c && c.msPerTick !== null && c.msPerTick !== undefined) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function formatDurationMs(ms) {
+    var val = Number(ms || 0);
+    if (val <= 0) return '-';
+    return val >= 1000 ? (val / 1000).toFixed(1) + 's' : Math.round(val) + 'ms';
+  }
+
+  function formatMetricValue(m, mode, hasMsPerTick) {
     if (mode === 'allocation') {
       var mb = m.totalValue / 1048576;
       return mb >= 0.1 ? mb.toFixed(1) + 'MB' : Math.round(m.totalValue / 1024) + 'KB';
     }
-    if (m.msPerTick !== null && m.msPerTick !== undefined) {
+    if (hasMsPerTick && m.msPerTick !== null && m.msPerTick !== undefined) {
       return m.msPerTick.toFixed(2) + 'ms/t';
     }
-    if (m.totalValue > 0) {
-      return Math.round(m.totalValue) + 'ms';
-    }
-    return '-';
+    return formatDurationMs(m.totalValue);
   }
 
   function render(container, profiler, windows, state, onChange) {
@@ -100,6 +119,8 @@
     var mode = (profiler && profiler.mode) || 'execution';
     var winIdx = state.selectedWindowIndex !== undefined ? state.selectedWindowIndex : null;
     var winObj = (winIdx !== null && Array.isArray(windows)) ? windows[winIdx] : null;
+    var isCurrentRender = thread.type === 'render' || /^render thread$/i.test(thread.name || '');
+    var hasMsPerTick = mode !== 'allocation' && !isCurrentRender && treeHasMsPerTick(tree);
 
     var sourcesSet = { all: true };
     function collectSrc(nodes) {
@@ -111,18 +132,29 @@
     collectSrc(tree);
 
     var threadTabs = threads.slice(0, 20).map(function (t, idx) {
-      var labelVal = mode === 'allocation'
-        ? ((Number(t.totalValue || 0) / 1048576).toFixed(1) + 'MB')
-        : (Math.round(Number(t.totalValue || 0)) + 'ms');
       var isRender = t.type === 'render' || /^render thread$/i.test(t.name || '');
       var isMain = !isRender && (t.type === 'main' || /server thread/i.test(t.name || ''));
       var isIdle = !!t.idleOnly;
+      var isProfiler = !!t.isProfilerThread;
+      var labelVal = '';
+      if (mode === 'allocation') {
+        labelVal = (Number(t.totalValue || 0) / 1048576).toFixed(1) + 'MB';
+      } else if (isIdle) {
+        labelVal = '休眠';
+      } else if (t.activePercent !== null && t.activePercent !== undefined && !isNaN(Number(t.activePercent))) {
+        labelVal = '活跃 ' + Math.round(Number(t.activePercent)) + '%';
+      } else {
+        labelVal = formatDurationMs(t.totalValue);
+      }
+      var tabTitle = mode === 'allocation'
+        ? '分配总量 ' + ((Number(t.totalValue || 0) / 1048576).toFixed(1)) + 'MB'
+        : '采样窗口累计 ' + formatDurationMs(t.totalValue) + (t.activePercent !== undefined && t.activePercent !== null ? (' · 活跃 ' + Number(t.activePercent).toFixed(1) + '%') : '');
       var roleCls = isRender ? ' is-role-render' : (isMain ? ' is-role-main' : '');
-      var idleCls = isIdle ? ' is-idle-thread' : '';
+      var idleCls = isIdle ? ' is-idle-thread' : (isProfiler ? ' is-profiler-thread' : '');
       var roleBadge = isRender
         ? '<em class="thread-role-badge role-render">渲染</em>'
-        : (isMain ? '<em class="thread-role-badge role-main">主线程/集成服</em>' : (isIdle ? '<em class="thread-role-badge role-idle">休眠</em>' : ''));
-      return '<button type="button" class="mc-pill-tab' + (idx === threadIdx ? ' is-active' : '') + roleCls + idleCls + '" data-thread-idx="' + idx + '">' +
+        : (isMain ? '<em class="thread-role-badge role-main">主线程/集成服</em>' : (isProfiler ? '<em class="thread-role-badge role-profiler">采样器</em>' : (isIdle ? '<em class="thread-role-badge role-idle">休眠</em>' : '')));
+      return '<button type="button" class="mc-pill-tab' + (idx === threadIdx ? ' is-active' : '') + roleCls + idleCls + '" data-thread-idx="' + idx + '" title="' + esc(tabTitle) + '">' +
         roleBadge + esc(t.name) + ' <span>' + esc(labelVal) + '</span></button>';
     }).join('');
 
@@ -182,7 +214,7 @@
               '</div>' +
               '<span class="metric-self ' + (isHotSelf ? 'is-hot' : '') + '">' + m.selfPercent.toFixed(1) + '%</span>' +
               '<span class="metric-total">' + m.totalPercent.toFixed(1) + '%</span>' +
-              '<span class="metric-ms">' + esc(formatMetricValue(m, mode)) + '</span>' +
+              '<span class="metric-ms">' + esc(formatMetricValue(m, mode, hasMsPerTick)) + '</span>' +
             '</div>' +
           '</div>';
 
@@ -249,7 +281,7 @@
       bodyHtml =
         '<div class="tree-head">' +
           '<span>方法调用路径 & 归属来源（共 ' + esc(thread.methodCount || 0) + ' 个索引节点）</span>' +
-          '<span class="tree-head-cols"><span>占比条</span><span>Self%</span><span>Total%</span><span>' + (mode === 'allocation' ? '分配量' : 'Tick耗时') + '</span></span>' +
+          '<span class="tree-head-cols"><span>占比条</span><span>Self%</span><span>Total%</span><span>' + (mode === 'allocation' ? '分配量' : (hasMsPerTick ? 'Tick耗时' : '采样累计')) + '</span></span>' +
         '</div>' +
         '<div class="tree-body">' + rowsHtml + '</div>';
     } else if (thread.idleOnly) {

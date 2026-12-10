@@ -37,5 +37,5 @@ $afterId = isset($after) ? (string) $after : '';
 </div>
 
 <?php $view->section('scripts'); ?>
-<script src="/assets/js/report-compare.js"></script>
+<script src="<?= $e($asset('/assets/js/report-compare.js')) ?>"></script>
 <?php $view->endSection(); ?>

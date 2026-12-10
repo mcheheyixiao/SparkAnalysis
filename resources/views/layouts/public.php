@@ -1,6 +1,7 @@
 <?php
 /** @var \App\Core\View $view */
 /** @var callable(mixed): string $e */
+/** @var callable(string): string $asset */
 $pageTitle = isset($title) && is_string($title) && $title !== '' ? $title : 'Spark AI Analyzer';
 $nav = isset($activeNav) && is_string($activeNav) ? $activeNav : '';
 ?>
@@ -11,7 +12,7 @@ $nav = isset($activeNav) && is_string($activeNav) ? $activeNav : '';
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title><?= $e($pageTitle) ?></title>
   <link rel="icon" type="image/svg+xml" href="/assets/img/favicon.svg" />
-  <link rel="stylesheet" href="/assets/css/mc-saas.css" />
+  <link rel="stylesheet" href="<?= $e($asset('/assets/css/mc-saas.css')) ?>" />
   <?= $view->yield('head') ?>
 </head>
 <body>
@@ -57,7 +58,7 @@ $nav = isset($activeNav) && is_string($activeNav) ? $activeNav : '';
   </footer>
 
   <div id="mc-toast" class="mc-toast" role="status" aria-live="polite"></div>
-  <script src="/assets/js/app.js"></script>
+  <script src="<?= $e($asset('/assets/js/app.js')) ?>"></script>
   <?= $view->yield('scripts') ?>
 </body>
 </html>

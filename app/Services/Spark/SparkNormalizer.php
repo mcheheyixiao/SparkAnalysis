@@ -52,6 +52,20 @@ final class SparkNormalizer
         'sun.nio.ch.EPoll.wait',
         'sun.nio.ch.WEPoll.wait',
         'sun.nio.ch.KQueue.poll',
+        'sun.nio.ch.Net.poll',
+        'sun.nio.ch.Net.accept',
+        'sun.nio.ch.WindowsSelectorImpl$SubSelector.poll0',
+        'sun.nio.ch.PollArrayWrapper.poll0',
+        'sun.nio.ch.SocketDispatcher.read',
+        'sun.nio.fs.WindowsNativeDispatcher.GetQueuedCompletionStatus',
+        'sun.nio.fs.LinuxWatchService$Poller.poll',
+        'sun.nio.fs.BSDWatchService$Poller.poll',
+        'sun.nio.fs.UnixNativeDispatcher.read',
+        'java.lang.ref.Reference.waitForReferencePendingList',
+        'java.lang.ref.ReferenceQueue.remove',
+        'jdk.internal.misc.Signal.dispatch',
+        'java.net.PlainSocketImpl.socketAccept',
+        'java.net.SocketInputStream.socketRead',
         'java.util.concurrent.SynchronousQueue.poll',
         'java.util.concurrent.LinkedBlockingQueue.take',
         'java.util.concurrent.ArrayBlockingQueue.take',
@@ -337,10 +351,10 @@ final class SparkNormalizer
                     'msptMax' => $this->toFloatOrNull($stat['msptMax'] ?? null),
                     'cpuProcess' => $this->toFloatOrNull($stat['cpuProcess'] ?? null),
                     'cpuSystem' => $this->toFloatOrNull($stat['cpuSystem'] ?? null),
-                    'players' => $this->toIntOrNull($stat['players'] ?? null),
-                    'entities' => $this->toIntOrNull($stat['entities'] ?? null),
-                    'tileEntities' => $this->toIntOrNull($stat['tileEntities'] ?? null),
-                    'chunks' => $this->toIntOrNull($stat['chunks'] ?? null),
+                    'players' => $this->toNonNegativeIntOrNull($stat['players'] ?? null),
+                    'entities' => $this->toNonNegativeIntOrNull($stat['entities'] ?? null),
+                    'tileEntities' => $this->toNonNegativeIntOrNull($stat['tileEntities'] ?? null),
+                    'chunks' => $this->toNonNegativeIntOrNull($stat['chunks'] ?? null),
                     'startTime' => $startTime,
                     'endTime' => $endTime,
                     'duration' => $durationMs,
@@ -1130,6 +1144,7 @@ final class SparkNormalizer
         foreach ($threads as $t) {
             $isCore = $t['type'] === 'main' || $t['type'] === 'render';
             $isIdleOnly = !empty($t['idleOnly']);
+            $isProfilerThread = !empty($t['isProfilerThread']);
             unset($t['_activeValue']);
 
             if ($isCore) {
@@ -1164,8 +1179,9 @@ final class SparkNormalizer
                 'type' => $t['type'],
                 'totalValue' => $t['totalValue'],
                 'activePercent' => $t['activePercent'],
-                'methodCount' => $t['methodCount'],
                 'idleOnly' => true,
+                'isProfilerThread' => $isProfilerThread,
+                'methodCount' => $t['methodCount'],
                 'tree' => [],
                 'topSelfMethods' => [],
                 'topInclusiveMethods' => [],
@@ -1622,6 +1638,7 @@ final class SparkNormalizer
             'totalValue' => round($threadTotalValue, 3),
             'activePercent' => $activePercent,
             'idleOnly' => $idleOnly,
+            'isProfilerThread' => $this->isProfilerSelfThread($threadName),
             '_activeValue' => round($activeValue, 3),
             'methodCount' => $methodCount,
             'indexedNodeCount' => $methodCount,
@@ -1783,6 +1800,11 @@ final class SparkNormalizer
         return false;
     }
 
+    private function isProfilerSelfThread(string $threadName): bool
+    {
+        return preg_match('/^(?:spark-(?:java-sampler|async-sampler|monitoring-thread|worker-pool)|render-profiler-writer)/i', $threadName) === 1;
+    }
+
     /**
      * @param array<string, mixed> $thread
      */
@@ -1798,9 +1820,9 @@ final class SparkNormalizer
             return 1;
         }
         if (empty($thread['idleOnly'])) {
-            return 2;
+            return !empty($thread['isProfilerThread']) ? 3 : 2;
         }
-        return 3;
+        return 4;
     }
 
     /**
@@ -2257,6 +2279,12 @@ final class SparkNormalizer
             return (int) $value;
         }
         return null;
+    }
+
+    private function toNonNegativeIntOrNull(mixed $value): ?int
+    {
+        $intVal = $this->toIntOrNull($value);
+        return ($intVal !== null && $intVal >= 0) ? $intVal : null;
     }
 
     private function toFloatOrNull(mixed $value): ?float

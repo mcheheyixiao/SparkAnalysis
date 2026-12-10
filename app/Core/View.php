@@ -24,6 +24,25 @@ final class View
         return htmlspecialchars((string) ($value ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 
+    public static function asset(string $path): string
+    {
+        $cleanPath = '/' . ltrim(str_replace('\\', '/', trim($path)), '/');
+        if ($cleanPath === '/' || str_contains($cleanPath, '..')) {
+            return $cleanPath;
+        }
+
+        $diskPath = dirname(__DIR__, 2) . '/public' . $cleanPath;
+        if (is_file($diskPath)) {
+            $mtime = @filemtime($diskPath);
+            if (is_int($mtime) && $mtime > 0) {
+                $sep = str_contains($cleanPath, '?') ? '&' : '?';
+                return $cleanPath . $sep . 'v=' . $mtime;
+            }
+        }
+
+        return $cleanPath;
+    }
+
     /**
      * @param array<string, mixed> $data
      */
@@ -99,13 +118,14 @@ final class View
 
         $view = $this;
         $e = static fn (mixed $v): string => self::e($v);
+        $asset = static fn (string $path): string => self::asset($path);
 
         ob_start();
         try {
-            (static function (string $__path, array $__data, View $view, callable $e): void {
+            (static function (string $__path, array $__data, View $view, callable $e, callable $asset): void {
                 extract($__data, EXTR_SKIP);
                 require $__path;
-            })($filePath, $data, $view, $e);
+            })($filePath, $data, $view, $e, $asset);
             return (string) ob_get_clean();
         } catch (\Throwable $ex) {
             ob_end_clean();

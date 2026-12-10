@@ -1,6 +1,7 @@
 <?php
 /** @var \App\Core\View $view */
 /** @var callable(mixed): string $e */
+/** @var callable(string): string $asset */
 $pageTitle = isset($title) && is_string($title) && $title !== '' ? $title : '管理后台 - Spark AI Analyzer';
 $active = isset($activeAdmin) && is_string($activeAdmin) ? $activeAdmin : '';
 ?>
@@ -11,8 +12,8 @@ $active = isset($activeAdmin) && is_string($activeAdmin) ? $activeAdmin : '';
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title><?= $e($pageTitle) ?> · 管理后台</title>
   <link rel="icon" type="image/svg+xml" href="/assets/img/favicon.svg" />
-  <link rel="stylesheet" href="/assets/css/mc-saas.css" />
-  <link rel="stylesheet" href="/assets/css/admin.css" />
+  <link rel="stylesheet" href="<?= $e($asset('/assets/css/mc-saas.css')) ?>" />
+  <link rel="stylesheet" href="<?= $e($asset('/assets/css/admin.css')) ?>" />
 </head>
 <body>
   <header class="mc-obsidian-bar">
@@ -56,8 +57,8 @@ $active = isset($activeAdmin) && is_string($activeAdmin) ? $activeAdmin : '';
   </main>
 
   <div id="mc-toast" class="mc-toast" role="status" aria-live="polite"></div>
-  <script src="/assets/js/app.js"></script>
-  <script src="/assets/js/admin.js"></script>
+  <script src="<?= $e($asset('/assets/js/app.js')) ?>"></script>
+  <script src="<?= $e($asset('/assets/js/admin.js')) ?>"></script>
   <?= $view->yield('scripts') ?>
 </body>
 </html>

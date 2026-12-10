@@ -37,5 +37,5 @@ $id = isset($reportId) ? (string) $reportId : '';
 </div>
 
 <?php $view->section('scripts'); ?>
-<script src="/assets/js/analyze-sse.js"></script>
+<script src="<?= $e($asset('/assets/js/analyze-sse.js')) ?>"></script>
 <?php $view->endSection(); ?>
