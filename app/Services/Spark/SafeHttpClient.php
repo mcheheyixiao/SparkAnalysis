@@ -277,10 +277,29 @@ final class SafeHttpClient
         $tooLarge = false;
         $headers = [];
 
-        $resolveList = [];
+        $ipv4s = [];
+        $ipv6s = [];
         foreach ($resolvedIps as $ip) {
-            $formattedIp = str_contains($ip, ':') ? "[{$ip}]" : $ip;
-            $resolveList[] = "{$host}:{$port}:{$formattedIp}";
+            if (str_contains($ip, ':')) {
+                $ipv6s[] = "[{$ip}]";
+            } else {
+                $ipv4s[] = $ip;
+            }
+        }
+
+        // libcurl 同一 host:port 传多条 RESOLVE 会后者覆盖前者，需单条逗号拼接并优先公网 IPv4 避开无 IPv6 容器秒断
+        $resolveList = [];
+        $ipResolveMode = null;
+        if ($ipv4s !== []) {
+            $resolveList = ["{$host}:{$port}:" . implode(',', $ipv4s)];
+            if (defined('CURL_IPRESOLVE_V4')) {
+                $ipResolveMode = CURL_IPRESOLVE_V4;
+            }
+        } elseif ($ipv6s !== []) {
+            $resolveList = ["{$host}:{$port}:" . implode(',', $ipv6s)];
+            if (defined('CURL_IPRESOLVE_V6')) {
+                $ipResolveMode = CURL_IPRESOLVE_V6;
+            }
         }
 
         $options = [
@@ -321,6 +340,9 @@ final class SafeHttpClient
 
         if ($resolveList !== []) {
             $options[CURLOPT_RESOLVE] = $resolveList;
+        }
+        if ($ipResolveMode !== null) {
+            $options[CURLOPT_IPRESOLVE] = $ipResolveMode;
         }
         if (defined('CURLPROTO_HTTPS')) {
             $options[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
