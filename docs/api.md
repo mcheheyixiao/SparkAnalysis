@@ -1,4 +1,4 @@
-# Spark AI Analyzer Backend — API 契约文档
+# StarCarefree Spark AI Backend — API 契约文档
 
 > 本文档面向**前端开发者**，描述所有与后端交互的 API 接口。  
 > 后端不提供 JSON 上传、不暴露 raw spark data、不返回 API Key 明文。
@@ -95,10 +95,10 @@
 ### fallback 报告说明
 
 当 `isFallback: true` 时：
-- AI 结构化输出解析失败，系统已使用规则预分析生成可读报告
+- AI 未配置、禁用、超时、请求失败、结构化输出解析失败或证据引用校验失败时，系统使用规则预分析生成可读报告
 - `markdownReport` 包含完整的中文兜底诊断内容
 - 前端应显示友好提示："本报告使用规则兜底分析生成"
-- 建议用户重新分析或联系管理员检查 AI 配置
+- `diagnosis` 和采样证据不依赖 AI。管理员可检查 AI 配置，用户可继续沿证据和行动卡排查
 
 ---
 
@@ -298,6 +298,40 @@
 - `GET /reports/:id` 在 `pending`/`processing` 时也返回 200，不会 404
 - 前端可根据 `status` 字段判断展示进度页还是结果页
 - 普通用户接口**不返回** `rawMetadataJson`、`errorDetailJson`、`clientIpHash`
+
+**调用栈字段（`normalizedSummary.profiler.threads`）：**
+
+- 每个线程新增 `methodCount`（已解析栈位置数）、`truncated`（热点列表或解析范围受限）、`treeIncomplete`（原始调用树存在无效引用、循环或超过 128 层的分支）。`topMethods` 最多保存 30 个热点；`nodes` 保存最多 20,000 个紧凑栈位置，`indexedNodeCount` 和 `indexTruncated` 表明索引规模与截断情况。
+- `topMethods` 保留原字段，并新增 `id`、`parentId`、`descriptor`、`lineNumber`、`sourceKind`、`callPath`、`callees`、`omittedCallees`。
+- `id` 是当前报告、当前线程内的栈位置，不能跨线程或跨报告比较。`descriptor` 是 JVM 方法签名，用来区分重载方法；`lineNumber` 仅在采样数据提供有效行号时返回。
+- `callPath` 按线程入口到热点顺序保存每一帧；`callees` 保存最多 10 个直接子调用，按占比排序；`omittedCallees` 表示未展示的直接子调用数。这些是采样调用关系，不是调用次数或跨线程依赖。
+- `sourceKind` 为 `mapping`（精确来源映射）、`explicit`（报告标注）或 `package`（包名推断）。包名推断只识别已知的 Minecraft、Java、加载器和系统代码，不用于猜测具体插件。
+- 方法 `percent` / `totalPercent` 是包含子调用的占比，分母为当前线程采样总量；父子占比不能相加。`selfPercent` 为扣除直接子调用后的自身占比，数据不足或不一致时不返回。
+- `profiler.sources.totalPercent` 是第一个主线程中该来源子树去除同来源父子重叠后的覆盖占比；不同来源仍可能重叠。`selfPercent` 为该来源方法的自身占比之和。来源统计使用完整已解析树，不受前 30 个热点限制；不完整调用树不计算来源占比。
+- 前端可选择线程、筛选方法与来源、展开调用路径和直接子调用。旧报告未保存路径时明确提示重新采样；未保存 `normalizedSummary` 时仅展示已保存的可读报告。
+- 新报告的 `markdownReport` 附带调用路径、主线程来源开销和采样限制；AI JSON 保存关闭或规则兜底时仍保留。AI 提示要求涉及热点的结论引用线程名、栈 ID、方法名和占比；这些结论仍属于 AI 推断。
+
+**指标口径与诊断：**
+
+- 新报告 `schemaVersion: 2`。`timing.durationSeconds` 来自采样起止时间（毫秒）或明确的秒字段；`uptimeSeconds` 单独保存。采样间隔不作为采样时长。
+- TPS 的 `latest` 与 `mean` 分开；MSPT 的 `mean`、`median`、`p95`、`max` 与 `windowMedianMean` 分开。后者只表示各窗口中位数的均值，不是真实平均 MSPT。
+- `metricProvenance` 按字段路径记录 `unit`、`rawPath`、`timeScope` 和 `estimated`。GC 的 `scope` 区分 `uptime`、`sample`、`unknown`；按次数乘平均暂停估算的总耗时标记 `timeEstimated`，不当成本次采样暂停频率。
+- `profiler` 保存采样 `mode`、`aggregation`、`intervalMicros`、`tickThresholdMs` 与 `windows`。节点、线程的 `windowWeights` 只有与原始窗口次序严格对齐时保存。缺失窗口权重时，不以全程热点代替窗口热点。
+- 页面按完整方法名和描述符聚合并去除递归覆盖重叠；缺失签名时保留独立栈位置。不完整索引的聚合占比显示未知。
+- 顶层 `diagnosis` 包含独立的 `runtime`（`normal/sustained_slowdown/spikes/unknown`）、`localization`（`anomaly/subsystem/source_candidate/unresolved`）、`evidenceQuality`（`sufficient/limited/missing`），以及 `headline`、`nextStep`、`findings`、`evidence`、`actions`、`samplingAdvice`。新手和专业视图共享同一证据记录。
+- `findings.evidenceIds/actionIds` 引用报告内证据与行动；行动包含适用条件、位置、步骤、风险、回滚和复测要求。页面可通过 `#finding=finding-runtime`、`#evidence=证据ID` 分享对应条目。
+- AI 不能覆盖规则严重程度和结构化诊断标题；新版 AI 证据、原因必须提供有效 `evidence_ids`，原因至少引用调用栈证据。不符合引用或测量数字校验要求时降级到规则报告。这些校验不等同于确认因果关系。
+- `saveNormalized=false` 时保留 `ruleAnalysis.diagnosis` 和 Markdown，调用树交互及定量对比不可用。旧报告显示口径限制，需重新采样验证。
+
+### 4.4 GET /api/public/reports/compare
+
+无需认证。查询参数 `before`、`after` 为两个不同的已完成报告 UUID。
+
+成功响应的 `data` 包含 `result`（`improved/worsened/no_clear_change/incomparable`）、`comparability`（`comparable/limited/incomparable`）、`summary`、`conditions`、`metrics`、`methods`、`limitations`。
+
+比较先核对指标口径、采样模式、聚合、间隔、tick 阈值、目标 TPS、版本、时长、玩家与实体负载、窗口覆盖和调用树完整度。关键条件不符时只显示差值，不给修复有效结论；缺失条件明确标记受限。GC 运行期累计值不参与比较。方法按线程身份、名称和描述符匹配，不跨报告匹配栈 ID。单次前后采样变化不证明修复的因果效果。
+
+参数无效或报告未完成返回 `INVALID_REPORT_QUERY`；报告不存在返回 `REPORT_NOT_FOUND`。
 
 ---
 

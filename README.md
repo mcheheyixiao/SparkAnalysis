@@ -1,4 +1,4 @@
-# Spark AI Analyzer
+# StarCarefree Spark AI
 
 为 Minecraft 服主提供 spark 性能报告 AI 分析平台。用户粘贴 `https://spark.lucko.me/{code}` 链接，后端自动抓取 spark 报告数据，前端展示中文诊断报告。
 
@@ -879,7 +879,7 @@ location / {
     try_files $uri $uri/ /index.html;
 }
 
-# Spark AI Analyzer Backend API
+# StarCarefree Spark AI Backend API
 location /api/ {
     proxy_pass http://127.0.0.1:3001/api/;
     proxy_http_version 1.1;

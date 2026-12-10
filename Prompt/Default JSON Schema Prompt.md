@@ -120,7 +120,6 @@ markdown_report 是简短的中文 Markdown 摘要，供后端进一步加工。
 ## 关键证据（列出主要证据）
 ## 疑似原因（简要说明）
 ## 修复建议（简要列出）
-## 缺失信息
 
 markdown_report 不要超过 1200 个中文字符。
 如果内容太长，优先保证 JSON 合法性，可以进一步缩短 markdown_report。
