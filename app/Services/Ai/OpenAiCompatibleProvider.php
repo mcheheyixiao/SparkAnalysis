@@ -73,21 +73,20 @@ final class OpenAiCompatibleProvider implements AiProviderInterface
             'Authorization: Bearer ' . $apiKey,
         ];
 
-        $response = $this->transport !== null
-            ? ($this->transport)($endpoint, $headers, $payloadJson, $timeoutMs)
-            : $this->executeCurl($endpoint, $headers, $payloadJson, $timeoutMs, $apiKey);
+        $hasResponseFormat = isset($payload['response_format']);
+        $response = $this->dispatchRequest($endpoint, $headers, $payloadJson, $timeoutMs, $apiKey);
+        $status = $response['status'];
+        $body = $response['body'];
 
-        $errno = (int) ($response['errno'] ?? 0);
-        if ((defined('CURLE_OPERATION_TIMEDOUT') && $errno === CURLE_OPERATION_TIMEDOUT) || $errno === 28) {
-            throw new AppException('AI_TIMEOUT', 'AI 接口请求超时');
+        if (($status === 400 || $status === 422) && $hasResponseFormat) {
+            $upstreamMsg = $this->extractUpstreamError($body);
+            if (self::isResponseFormatUnsupported($upstreamMsg) || self::isResponseFormatUnsupported($body)) {
+                unset($payload['response_format']);
+                $response = $this->dispatchRequest($endpoint, $headers, JsonHelper::encode($payload), $timeoutMs, $apiKey);
+                $status = $response['status'];
+                $body = $response['body'];
+            }
         }
-        if ($errno !== 0) {
-            $err = self::sanitizeSecret((string) ($response['error'] ?? "curl error {$errno}"), $apiKey);
-            throw new AppException('AI_ERROR', 'AI 接口网络调用失败: ' . $err);
-        }
-
-        $status = (int) ($response['status'] ?? 0);
-        $body = (string) ($response['body'] ?? '');
 
         if ($status < 200 || $status >= 300) {
             $upstreamMsg = $this->extractUpstreamError($body);
@@ -109,12 +108,16 @@ final class OpenAiCompatibleProvider implements AiProviderInterface
         $inputTokens = max(0, (int) ($usage['prompt_tokens'] ?? $usage['input_tokens'] ?? 0));
         $outputTokens = max(0, (int) ($usage['completion_tokens'] ?? $usage['output_tokens'] ?? 0));
         $resolvedModel = trim((string) ($decoded['model'] ?? $model));
+        $finishReason = isset($decoded['choices'][0]['finish_reason']) && is_string($decoded['choices'][0]['finish_reason'])
+            ? $decoded['choices'][0]['finish_reason']
+            : null;
 
         return [
             'content' => $content,
             'model' => $resolvedModel !== '' ? $resolvedModel : $model,
             'inputTokens' => $inputTokens,
             'outputTokens' => $outputTokens,
+            'finishReason' => $finishReason,
         ];
     }
 
@@ -149,14 +152,59 @@ final class OpenAiCompatibleProvider implements AiProviderInterface
         }
         $clean = LogService::sanitizeText($clean);
         $clean = preg_replace('/Authorization\s*:\s*Bearer\s+\S+/i', 'Authorization: Bearer ****', $clean) ?? $clean;
+        $clean = preg_replace('/x-api-key\s*:\s*\S+/i', 'x-api-key: ****', $clean) ?? $clean;
         return mb_substr(trim($clean), 0, 400);
+    }
+
+    /**
+     * @param list<string> $headers
+     * @return array{status: int, body: string}
+     */
+    private function dispatchRequest(
+        string $endpoint,
+        array $headers,
+        string $payloadJson,
+        int $timeoutMs,
+        string $apiKey
+    ): array {
+        $response = $this->transport !== null
+            ? ($this->transport)($endpoint, $headers, $payloadJson, $timeoutMs)
+            : self::postCurl($endpoint, $headers, $payloadJson, $timeoutMs, $apiKey);
+
+        $errno = (int) ($response['errno'] ?? 0);
+        if ((defined('CURLE_OPERATION_TIMEDOUT') && $errno === CURLE_OPERATION_TIMEDOUT) || $errno === 28) {
+            throw new AppException('AI_TIMEOUT', 'AI 接口请求超时');
+        }
+        if ($errno !== 0) {
+            $err = self::sanitizeSecret((string) ($response['error'] ?? "curl error {$errno}"), $apiKey);
+            throw new AppException('AI_ERROR', 'AI 接口网络调用失败: ' . $err);
+        }
+
+        return [
+            'status' => (int) ($response['status'] ?? 0),
+            'body' => (string) ($response['body'] ?? ''),
+        ];
+    }
+
+    private static function isResponseFormatUnsupported(string $text): bool
+    {
+        if ($text === '') {
+            return false;
+        }
+        $lower = strtolower($text);
+        foreach (['response_format', 'json_object', 'not supported', 'unsupported', 'unrecognized'] as $needle) {
+            if (str_contains($lower, $needle)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
      * @param list<string> $headers
      * @return array{status: int, body: string, error: string, errno: int}
      */
-    private function executeCurl(
+    public static function postCurl(
         string $endpoint,
         array $headers,
         string $payloadJson,

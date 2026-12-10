@@ -17,6 +17,7 @@ use App\Services\Admin\AuditLogService;
 use App\Services\Admin\LogService;
 use App\Services\Admin\PromptService;
 use App\Services\Admin\SettingsService;
+use App\Services\Ai\AiProviderFactory;
 use App\Services\Ai\AiProviderInterface;
 use App\Services\Ai\OpenAiCompatibleProvider;
 use App\Services\Report\ReportRepository;
@@ -34,11 +35,11 @@ final class AdminApiController
     private PromptService $prompts;
     private LogService $logs;
     private AuditLogService $auditLogs;
-    /** @var callable(string, string, string, int): AiProviderInterface */
+    /** @var callable */
     private $aiProviderFactory;
 
     /**
-     * @param (callable(string, string, string, int): AiProviderInterface)|null $aiProviderFactory
+     * @param (callable(string, string, string, int, string=): AiProviderInterface)|null $aiProviderFactory
      */
     public function __construct(
         ?Database $db = null,
@@ -63,9 +64,10 @@ final class AdminApiController
             string $baseUrl,
             string $apiKey,
             string $model,
-            int $timeoutMs
+            int $timeoutMs,
+            string $provider = 'deepseek'
         ): AiProviderInterface {
-            return new OpenAiCompatibleProvider($baseUrl, $apiKey, $model, $timeoutMs);
+            return AiProviderFactory::create($provider, $baseUrl, $apiKey, $model, $timeoutMs);
         };
     }
 
@@ -254,10 +256,10 @@ final class AdminApiController
             : (float) ($existing['temperature'] ?? 0.30);
         $maxTokens = array_key_exists('maxTokens', $body)
             ? $body['maxTokens']
-            : (int) ($existing['max_tokens'] ?? 4096);
+            : (int) ($existing['max_tokens'] ?? 6144);
         $timeoutMs = array_key_exists('timeoutMs', $body)
             ? $body['timeoutMs']
-            : (int) ($existing['timeout_ms'] ?? 60000);
+            : (int) ($existing['timeout_ms'] ?? 90000);
         $enabled = array_key_exists('enabled', $body)
             ? $body['enabled']
             : ((int) ($existing['enabled'] ?? 0) === 1);
@@ -265,7 +267,7 @@ final class AdminApiController
         if ($provider === '' || mb_strlen($provider) > 32) {
             throw new AppException('INVALID_ADMIN_INPUT', 'provider 长度必须在 1 到 32 之间', $request->requestId());
         }
-        OpenAiCompatibleProvider::resolveChatCompletionsUrl($baseUrl);
+        AiProviderFactory::validateBaseUrl($provider, $baseUrl, $model);
         if (mb_strlen($baseUrl) > 512) {
             throw new AppException('INVALID_ADMIN_INPUT', 'baseUrl 长度不能超过 512', $request->requestId());
         }
@@ -366,6 +368,12 @@ final class AdminApiController
 
         $stored = $this->db->fetchOne('SELECT * FROM ai_settings ORDER BY updated_at DESC LIMIT 1');
 
+        $providerName = isset($body['provider']) && is_string($body['provider']) && trim($body['provider']) !== ''
+            ? trim($body['provider'])
+            : trim((string) ($stored['provider'] ?? 'deepseek'));
+        if ($providerName === '') {
+            $providerName = 'deepseek';
+        }
         $baseUrl = isset($body['baseUrl']) && is_string($body['baseUrl']) && trim($body['baseUrl']) !== ''
             ? trim($body['baseUrl'])
             : trim((string) ($stored['base_url'] ?? ''));
@@ -374,7 +382,7 @@ final class AdminApiController
             : trim((string) ($stored['model'] ?? ''));
         $timeoutMs = isset($body['timeoutMs']) && is_int($body['timeoutMs'])
             ? max(5000, min(180000, $body['timeoutMs']))
-            : max(5000, min(180000, (int) ($stored['timeout_ms'] ?? 30000)));
+            : max(5000, min(180000, (int) ($stored['timeout_ms'] ?? 90000)));
 
         $apiKey = isset($body['apiKey']) && is_string($body['apiKey']) ? trim($body['apiKey']) : '';
         if ($apiKey === '' && !empty($stored['api_key_encrypted'])) {
@@ -391,7 +399,7 @@ final class AdminApiController
 
         $startNs = hrtime(true);
         try {
-            $provider = ($this->aiProviderFactory)($baseUrl, $apiKey, $model, $timeoutMs);
+            $provider = $this->buildAiProvider($providerName, $baseUrl, $apiKey, $model, $timeoutMs);
             $res = $provider->chatCompletion([
                 'messages' => [
                     ['role' => 'user', 'content' => 'Reply with OK'],
@@ -402,6 +410,9 @@ final class AdminApiController
                 'timeoutMs' => $timeoutMs,
             ]);
             $latencyMs = (int) round((hrtime(true) - $startNs) / 1_000_000);
+            $endpointProtocol = AiProviderFactory::shouldUseAnthropicMessages($providerName, $baseUrl, $model)
+                ? 'anthropic_messages'
+                : 'openai_chat_completions';
 
             $this->auditLogs->record($admin['id'], 'test_ai_settings', 'ai_settings', $stored['id'] ?? null, [
                 'ok' => true,
@@ -416,6 +427,7 @@ final class AdminApiController
                 'model' => $res['model'],
                 'inputTokens' => $res['inputTokens'],
                 'outputTokens' => $res['outputTokens'],
+                'endpointProtocol' => $endpointProtocol,
             ]);
         } catch (Throwable $e) {
             $latencyMs = (int) round((hrtime(true) - $startNs) / 1_000_000);
@@ -594,8 +606,8 @@ final class AdminApiController
                 'apiKeyMasked' => '',
                 'model' => 'deepseek-v4-pro',
                 'temperature' => 0.3,
-                'maxTokens' => 4096,
-                'timeoutMs' => 60000,
+                'maxTokens' => 6144,
+                'timeoutMs' => 90000,
                 'enabled' => false,
                 'updatedAt' => null,
             ];
@@ -616,5 +628,20 @@ final class AdminApiController
             'enabled' => (int) $row['enabled'] === 1,
             'updatedAt' => isset($row['updated_at']) ? (string) $row['updated_at'] : null,
         ];
+    }
+
+    private function buildAiProvider(
+        string $providerName,
+        string $baseUrl,
+        string $apiKey,
+        string $model,
+        int $timeoutMs
+    ): AiProviderInterface {
+        $ref = new \ReflectionFunction(\Closure::fromCallable($this->aiProviderFactory));
+        if ($ref->isVariadic() || $ref->getNumberOfParameters() >= 5) {
+            return ($this->aiProviderFactory)($baseUrl, $apiKey, $model, $timeoutMs, $providerName);
+        }
+
+        return ($this->aiProviderFactory)($baseUrl, $apiKey, $model, $timeoutMs);
     }
 }

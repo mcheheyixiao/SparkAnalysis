@@ -44,8 +44,7 @@
     }
   ],
   "retest_commands": ["复测命令 1", "复测命令 2"],
-  "missing_information": ["缺失的信息项 1", "缺失的信息项 2"],
-  "markdown_report": "简短中文 Markdown 摘要，不超过 1200 个中文字符。后端会根据结构化字段生成最终展示报告。优先保证 JSON 合法性，如果内容太长可以进一步缩短。"
+  "missing_information": ["缺失的信息项 1", "缺失的信息项 2"]
 }
 
 ---
@@ -103,27 +102,8 @@
 3. key_evidence 最多 5 条。
 4. retest_commands 最多 3 条。
 5. missing_information 最多 6 条。
-6. markdown_report 不超过 1200 个中文字符。
-7. beginner_explanation 不超过 500 个中文字符。
-8. 优先保证 JSON 完整合法，不要为了写长报告导致 JSON 截断。
-
----
-
-## markdown_report 要求
-
-markdown_report 是简短的中文 Markdown 摘要，供后端进一步加工。
-
-必须包含以下章节的简要内容：
-
-# 总结（2-4 句话）
-## 小白解释（简短）
-## 关键证据（列出主要证据）
-## 疑似原因（简要说明）
-## 修复建议（简要列出）
-
-markdown_report 不要超过 1200 个中文字符。
-如果内容太长，优先保证 JSON 合法性，可以进一步缩短 markdown_report。
-后端会根据结构化字段生成最终展示报告，所以 markdown_report 可以简洁。
+6. beginner_explanation 不超过 500 个中文字符。
+7. 优先保证 JSON 完整合法，避免输出过长导致 JSON 截断。
 
 ---
 
@@ -136,13 +116,13 @@ markdown_report 不要超过 1200 个中文字符。
 3. suspected_causes 可以为空数组。
 4. fix_plan 应给出"如何重新采集有效 spark 报告"的安全建议。
 5. missing_information 必须列出缺失项。
-6. markdown_report 必须解释为什么无法下结论，以及下一步该采集什么。
 
 ---
 
 ## 最终输出要求
 
-你只能输出 JSON 对象本身。
+你只能输出单个合法 JSON 对象本身，把所有思考与推理过程严格控制在内部。
+不要输出 `<think>` 标签或任何推理过程。
 不要输出 Markdown 代码块。
 不要输出解释。
 不要输出前后缀。

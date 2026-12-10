@@ -6,6 +6,13 @@ namespace App\Services\Ai;
 
 final class JsonRepair
 {
+    private static string $lastError = '';
+
+    public static function lastError(): string
+    {
+        return self::$lastError;
+    }
+
     public static function repair(string $raw): string
     {
         if ($raw === '') {
@@ -14,6 +21,12 @@ final class JsonRepair
 
         $text = preg_replace('/^\xEF\xBB\xBF/', '', $raw) ?? $raw;
         $text = trim($text);
+        $text = preg_replace('/<think>[\s\S]*?<\/think>/i', '', $text) ?? $text;
+        $text = preg_replace('/^\s*<think>[\s\S]*$/i', '', $text) ?? $text;
+        $text = trim($text);
+        if ($text === '') {
+            return '';
+        }
 
         if (preg_match('/```json\s*([\s\S]*?)```/i', $text, $m) === 1) {
             $text = trim($m[1]);
@@ -36,17 +49,125 @@ final class JsonRepair
      */
     public static function decode(string $raw): ?array
     {
+        self::$lastError = '';
         $repaired = self::repair($raw);
         if ($repaired === '') {
+            self::$lastError = 'empty_content';
             return null;
         }
 
         $decoded = json_decode($repaired, true, 512, JSON_INVALID_UTF8_SUBSTITUTE);
+        if (json_last_error() === JSON_ERROR_NONE && is_array($decoded) && !array_is_list($decoded)) {
+            return $decoded;
+        }
+
+        $firstError = json_last_error() !== JSON_ERROR_NONE
+            ? json_last_error_msg()
+            : 'decoded_not_assoc_array';
+
+        $salvaged = self::salvageTruncatedJson($repaired);
+        if ($salvaged !== null) {
+            $decodedSalvaged = json_decode($salvaged, true, 512, JSON_INVALID_UTF8_SUBSTITUTE);
+            if (json_last_error() === JSON_ERROR_NONE && is_array($decodedSalvaged) && !array_is_list($decodedSalvaged)) {
+                return $decodedSalvaged;
+            }
+        }
+
+        self::$lastError = $firstError;
+        return null;
+    }
+
+    public static function salvageTruncatedJson(string $json): ?string
+    {
+        $work = rtrim($json);
+        if ($work === '' || $work[0] !== '{') {
+            return null;
+        }
+
+        $len = strlen($work);
+        $inString = false;
+        $escaped = false;
+        /** @var list<string> $stack */
+        $stack = [];
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $work[$i];
+            if ($inString) {
+                if ($escaped) {
+                    $escaped = false;
+                    continue;
+                }
+                if ($ch === '\\') {
+                    $escaped = true;
+                    continue;
+                }
+                if ($ch === '"') {
+                    $inString = false;
+                }
+                continue;
+            }
+
+            if ($ch === '"') {
+                $inString = true;
+                continue;
+            }
+            if ($ch === '{' || $ch === '[') {
+                $stack[] = $ch;
+                continue;
+            }
+            if ($ch === '}' && $stack !== [] && $stack[count($stack) - 1] === '{') {
+                array_pop($stack);
+                continue;
+            }
+            if ($ch === ']' && $stack !== [] && $stack[count($stack) - 1] === '[') {
+                array_pop($stack);
+            }
+        }
+
+        if ($stack === []) {
+            return null;
+        }
+
+        if ($inString) {
+            if ($escaped) {
+                $work = substr($work, 0, -1);
+            }
+            $work = preg_replace('/(?<!\\\\)((?:\\\\\\\\)*)\\\\u[0-9a-fA-F]{0,3}$/', '$1', $work) ?? $work;
+            $work .= '"';
+        }
+
+        while (true) {
+            $work = rtrim($work);
+            $prev = $work;
+
+            if ($work !== '' && ($work[-1] === ',' || $work[-1] === ':')) {
+                $work = substr($work, 0, -1);
+                continue;
+            }
+
+            if ($stack[count($stack) - 1] === '{') {
+                $stripped = preg_replace('/([,{])\s*"(?:[^"\\\\]++|\\\\.)*+"\s*$/s', '$1', $work, 1);
+                if (is_string($stripped) && $stripped !== $work) {
+                    $work = $stripped;
+                    continue;
+                }
+            }
+
+            if ($work === $prev) {
+                break;
+            }
+        }
+
+        for ($i = count($stack) - 1; $i >= 0; $i--) {
+            $work .= $stack[$i] === '{' ? '}' : ']';
+        }
+
+        $decoded = json_decode($work, true, 512, JSON_INVALID_UTF8_SUBSTITUTE);
         if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded) || array_is_list($decoded)) {
             return null;
         }
 
-        return $decoded;
+        return $work;
     }
 
     private static function extractJsonObject(string $text): string

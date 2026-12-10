@@ -112,7 +112,11 @@ final class LogService
     {
         $result = [];
         foreach ($data as $key => $value) {
-            if (is_string($key) && preg_match('/api[-_]?key|password|secret|token|authorization/i', $key) === 1) {
+            // 放行计数型 *Tokens 整数/null 字段，避免误脱敏模型用量统计
+            $isTokenCount = is_string($key)
+                && (is_int($value) || $value === null)
+                && preg_match('/^(input|output|max|total|prompt|completion)_?tokens$/i', $key) === 1;
+            if (!$isTokenCount && is_string($key) && preg_match('/api[-_]?key|password|secret|token|authorization/i', $key) === 1) {
                 $result[$key] = '****';
                 continue;
             }

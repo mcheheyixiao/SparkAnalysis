@@ -5,8 +5,8 @@ $view->extend('layouts/admin');
 
 <div data-admin-page="ai">
   <div class="mc-card">
-    <h2 class="card-title">AI 模型与 OpenAI 兼容端点配置</h2>
-    <p class="card-sub">API Key 使用 AES-256-GCM 加密写入数据库，页面仅展示掩码；留空代表保持原有密钥不变。</p>
+    <h2 class="card-title">AI 模型与协议端点配置</h2>
+    <p class="card-sub">同时兼容 OpenAI /chat/completions 与 Anthropic /v1/messages 协议；API Key 使用 AES-256-GCM 加密写入数据库，页面仅展示掩码，留空代表保持原有密钥不变。</p>
 
     <form id="ai-settings-form">
       <div class="form-grid">
@@ -15,6 +15,8 @@ $view->extend('layouts/admin');
           <select id="ai-provider" name="provider" class="mc-select">
             <option value="deepseek">deepseek (OpenAI Compatible)</option>
             <option value="openai">openai</option>
+            <option value="commandcode">commandcode (OpenAI + Claude /v1/messages 自动路由)</option>
+            <option value="anthropic">anthropic (/v1/messages)</option>
             <option value="custom">custom</option>
           </select>
         </label>

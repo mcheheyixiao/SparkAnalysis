@@ -17,7 +17,7 @@ interface AiProviderInterface
      *   apiKey?: string,
      *   responseFormat?: array<string, mixed>
      * } $options
-     * @return array{content: string, model: string, inputTokens: int, outputTokens: int}
+     * @return array{content: string, model: string, inputTokens: int, outputTokens: int, finishReason?: ?string}
      */
     public function chatCompletion(array $options): array;
 }

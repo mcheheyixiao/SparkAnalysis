@@ -75,8 +75,8 @@ final class AiAnalysisService
 
         $model = '';
         $temperature = 0.3;
-        $maxTokens = 4096;
-        $timeoutMs = $this->settings->getInt('aiTimeoutMs', 60000);
+        $maxTokens = 6144;
+        $timeoutMs = $this->settings->getInt('aiTimeoutMs', 90000);
         $provider = $this->provider;
 
         if ($provider === null) {
@@ -88,6 +88,10 @@ final class AiAnalysisService
                 return $this->fallbackResult($normalized, $ruleAnalysis, $ruleSeverity, $ruleHeadline, $builtPrompt);
             }
 
+            $providerName = trim((string) ($row['provider'] ?? 'deepseek'));
+            if ($providerName === '') {
+                $providerName = 'deepseek';
+            }
             $baseUrl = trim((string) ($row['base_url'] ?? ''));
             $model = trim((string) ($row['model'] ?? ''));
             $encryptedKey = (string) ($row['api_key_encrypted'] ?? '');
@@ -112,11 +116,12 @@ final class AiAnalysisService
             }
 
             $temperature = isset($row['temperature']) ? (float) $row['temperature'] : 0.3;
-            $maxTokens = max(128, (int) ($row['max_tokens'] ?? 4096));
-            $rowTimeout = (int) ($row['timeout_ms'] ?? 60000);
-            $timeoutMs = max(5000, min($timeoutMs, $rowTimeout > 0 ? $rowTimeout : $timeoutMs));
+            $rowMaxTokens = (int) ($row['max_tokens'] ?? 0);
+            $maxTokens = $rowMaxTokens > 0 ? max(128, $rowMaxTokens) : 6144;
+            $rowTimeout = (int) ($row['timeout_ms'] ?? 0);
+            $timeoutMs = max(5000, $rowTimeout > 0 ? $rowTimeout : $timeoutMs);
 
-            $provider = new OpenAiCompatibleProvider($baseUrl, $apiKey, $model, $timeoutMs);
+            $provider = AiProviderFactory::create($providerName, $baseUrl, $apiKey, $model, $timeoutMs);
         }
 
         $inputTokens = null;
@@ -133,17 +138,28 @@ final class AiAnalysisService
             if ($model !== '') {
                 $options['model'] = $model;
             }
+            if (!($provider instanceof AnthropicMessagesProvider)) {
+                $options['responseFormat'] = ['type' => 'json_object'];
+            }
             $completion = $provider->chatCompletion($options);
 
             $resolvedModel = trim((string) ($completion['model'] ?? $model));
             $inputTokens = (int) ($completion['inputTokens'] ?? 0);
             $outputTokens = (int) ($completion['outputTokens'] ?? 0);
 
-            $decoded = JsonRepair::decode((string) ($completion['content'] ?? ''));
+            $rawContent = (string) ($completion['content'] ?? '');
+            $decoded = JsonRepair::decode($rawContent);
             if ($decoded === null) {
+                $safeContent = LogService::sanitizeText($rawContent);
                 $this->logs->write('warn', 'ai', 'AI 输出 JSON 损坏无法解析，已降级为纯规则报告', [
                     'model' => $resolvedModel,
                     'reportCode' => $normalized['code'] ?? '',
+                    'finishReason' => $completion['finishReason'] ?? null,
+                    'outputTokens' => $outputTokens,
+                    'contentLength' => mb_strlen($rawContent),
+                    'jsonError' => JsonRepair::lastError(),
+                    'contentHead' => mb_substr($safeContent, 0, 180),
+                    'contentTail' => mb_substr($safeContent, -180),
                 ]);
                 return $this->fallbackResult(
                     $normalized,

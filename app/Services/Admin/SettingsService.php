@@ -23,7 +23,7 @@ final class SettingsService
         'sparkFetchTimeoutMs' => ['type' => 'int', 'default' => 10000, 'min' => 1000, 'max' => 60000],
         'sparkRawMaxBytes' => ['type' => 'int', 'default' => 5242880, 'min' => 1024, 'max' => 10485760],
         'sparkFullMaxBytes' => ['type' => 'int', 'default' => 31457280, 'min' => 1048576, 'max' => 52428800],
-        'aiTimeoutMs' => ['type' => 'int', 'default' => 60000, 'min' => 5000, 'max' => 180000],
+        'aiTimeoutMs' => ['type' => 'int', 'default' => 90000, 'min' => 5000, 'max' => 180000],
         'publicRateLimitPerMinute' => ['type' => 'int', 'default' => 5, 'min' => 1, 'max' => 100],
         'publicRateLimitPerDay' => ['type' => 'int', 'default' => 30, 'min' => 1, 'max' => 1000],
         'maxConcurrency' => ['type' => 'int', 'default' => 2, 'min' => 1, 'max' => 5],
