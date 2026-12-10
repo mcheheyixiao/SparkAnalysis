@@ -311,6 +311,7 @@ final class SafeHttpClient
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_USERAGENT => 'SparkAIAnalyzer/2.0',
+            CURLOPT_ENCODING => '',
             CURLOPT_HTTPHEADER => ['Accept: application/json'],
             CURLOPT_HEADERFUNCTION => static function ($curl, string $headerLine) use (&$headers, &$tooLarge, $maxBytes): int {
                 $len = strlen($headerLine);

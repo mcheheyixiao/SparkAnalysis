@@ -9,7 +9,10 @@ final class SparkNormalizer
     public const SCHEMA_VERSION = 3;
     private const MAX_TREE_DEPTH = 128;
     private const MAX_INDEXED_NODES = 20000;
-    private const MAX_UI_TREE_NODES = 1200;
+    private const MAX_UI_TREE_NODES_CORE = 800;
+    private const MAX_UI_TREE_NODES_WORKER = 200;
+    private const MAX_ACTIVE_INTERACTIVE_THREADS = 15;
+    private const MAX_IDLE_THREAD_SUMMARIES = 30;
 
     private const GENERIC_SOURCES = [
         'minecraft',
@@ -1103,13 +1106,74 @@ final class SparkNormalizer
             if ($normalizedThread['treeIncomplete']) {
                 $limitations[] = "线程 {$normalizedThread['name']} 调用树存在无效引用、循环或超深分支（>128层），部分分支已截断。";
             }
-
-            if ($normalizedThread['type'] === 'render' && $renderThread === null) {
-                $renderThread = $normalizedThread;
-            } elseif ($normalizedThread['type'] === 'main' && $serverMainThread === null) {
-                $serverMainThread = $normalizedThread;
-            }
         }
+
+        usort($threads, function (array $a, array $b) use ($platformType): int {
+            $pa = $this->threadSortPriority($a, $platformType);
+            $pb = $this->threadSortPriority($b, $platformType);
+            if ($pa !== $pb) {
+                return $pa <=> $pb;
+            }
+            $va = (float) ($a['_activeValue'] ?? $a['totalValue'] ?? 0.0);
+            $vb = (float) ($b['_activeValue'] ?? $b['totalValue'] ?? 0.0);
+            if ($va !== $vb) {
+                return $vb <=> $va;
+            }
+            return ((float) ($b['totalValue'] ?? 0.0)) <=> ((float) ($a['totalValue'] ?? 0.0));
+        });
+
+        $finalThreads = [];
+        $activeWithTreeCount = 0;
+        $idleKeptCount = 0;
+        $omittedIdleThreadCount = 0;
+
+        foreach ($threads as $t) {
+            $isCore = $t['type'] === 'main' || $t['type'] === 'render';
+            $isIdleOnly = !empty($t['idleOnly']);
+            unset($t['_activeValue']);
+
+            if ($isCore) {
+                if (!$isIdleOnly) {
+                    $activeWithTreeCount++;
+                }
+                if ($t['type'] === 'render' && $renderThread === null) {
+                    $renderThread = $t;
+                } elseif ($t['type'] === 'main' && $serverMainThread === null) {
+                    $serverMainThread = $t;
+                }
+                $finalThreads[] = $t;
+                continue;
+            }
+
+            if (!$isIdleOnly && $activeWithTreeCount < self::MAX_ACTIVE_INTERACTIVE_THREADS) {
+                $activeWithTreeCount++;
+                $finalThreads[] = $t;
+                continue;
+            }
+
+            if ($isIdleOnly) {
+                if ($idleKeptCount >= self::MAX_IDLE_THREAD_SUMMARIES) {
+                    $omittedIdleThreadCount++;
+                    continue;
+                }
+                $idleKeptCount++;
+            }
+
+            $finalThreads[] = [
+                'name' => $t['name'],
+                'type' => $t['type'],
+                'totalValue' => $t['totalValue'],
+                'activePercent' => $t['activePercent'],
+                'methodCount' => $t['methodCount'],
+                'idleOnly' => true,
+                'tree' => [],
+                'topSelfMethods' => [],
+                'topInclusiveMethods' => [],
+                'sources' => [],
+                'sourceBreakdown' => [],
+            ];
+        }
+        $threads = $finalThreads;
 
         if ($platformType === 'client') {
             $primaryThreadRole = $renderThread !== null ? 'render' : 'main';
@@ -1160,6 +1224,7 @@ final class SparkNormalizer
             'sources' => $mainThreadSources,
             'sourceBreakdown' => $mainThreadSourceBreakdown,
             'declaredSources' => $declaredSources,
+            'omittedIdleThreadCount' => $omittedIdleThreadCount,
         ];
 
         if ($platformType === 'client') {
@@ -1287,7 +1352,6 @@ final class SparkNormalizer
             ?int $parentId,
             int $depth,
             array $activePoolIndices,
-            array $callPath,
             array $pathFrames
         ) use (
             &$walk,
@@ -1342,7 +1406,6 @@ final class SparkNormalizer
             $totalValue = array_sum($nodeTimes);
             $totalPercent = $threadTotalValue > 0.0 ? round(($totalValue / $threadTotalValue) * 100.0, 2) : 0.0;
 
-            $currentPath = array_merge($callPath, [$fullName]);
             $currentPathFrames = array_merge($pathFrames, [[
                 'className' => $className,
                 'methodName' => $methodName,
@@ -1384,10 +1447,9 @@ final class SparkNormalizer
             $childrenTotalValue = 0.0;
             $childrenTimesSum = array_fill(0, count($nodeTimes), 0.0);
             $childTreeNodes = [];
-            $directCallees = [];
 
             foreach ($childSpecs as $cSpec) {
-                $res = $walk($cSpec['node'], $cSpec['poolIdx'], $nodeId, $depth + 1, $nextActive, $currentPath, $currentPathFrames);
+                $res = $walk($cSpec['node'], $cSpec['poolIdx'], $nodeId, $depth + 1, $nextActive, $currentPathFrames);
                 if ($res['treeNode'] === null) {
                     continue;
                 }
@@ -1396,13 +1458,6 @@ final class SparkNormalizer
                     $childrenTimesSum[$w] = ($childrenTimesSum[$w] ?? 0.0) + $cVal;
                 }
                 $childTreeNodes[] = $res['treeNode'];
-                $directCallees[] = [
-                    'id' => $res['treeNode']['id'],
-                    'name' => $res['treeNode']['name'],
-                    'source' => $res['treeNode']['source'],
-                    'totalPercent' => $res['treeNode']['totalPercent'],
-                    'selfPercent' => $res['treeNode']['selfPercent'],
-                ];
             }
 
             $selfValue = max(0.0, $totalValue - $childrenTotalValue);
@@ -1418,24 +1473,26 @@ final class SparkNormalizer
                 foreach ($nodeTimes as $wIdx => $wVal) {
                     $wThreadTotal = $threadTimes[$wIdx] ?? 0.0;
                     $wSelfVal = max(0.0, $wVal - ($childrenTimesSum[$wIdx] ?? 0.0));
-                    $windowWeights[] = [
-                        'window' => $wIdx,
-                        'value' => round($wVal, 3),
-                        'percent' => $wThreadTotal > 0.0 ? round(($wVal / $wThreadTotal) * 100.0, 2) : 0.0,
-                        'selfValue' => round($wSelfVal, 3),
-                        'selfPercent' => $wThreadTotal > 0.0 ? round(($wSelfVal / $wThreadTotal) * 100.0, 2) : 0.0,
-                    ];
+                    $wValRounded = round($wVal, 3);
+                    $wPct = $wThreadTotal > 0.0 ? round(($wVal / $wThreadTotal) * 100.0, 2) : 0.0;
+                    $wSelfValRounded = round($wSelfVal, 3);
+                    $wSelfPct = $wThreadTotal > 0.0 ? round(($wSelfVal / $wThreadTotal) * 100.0, 2) : 0.0;
+                    if ($wValRounded > 0.0 || $wPct > 0.0 || $wSelfValRounded > 0.0 || $wSelfPct > 0.0) {
+                        $windowWeights[] = [
+                            'window' => $wIdx,
+                            'value' => $wValRounded,
+                            'percent' => $wPct,
+                            'selfValue' => $wSelfValRounded,
+                            'selfPercent' => $wSelfPct,
+                        ];
+                    }
                 }
             }
 
-            $isIdle = $this->isIdleMethod($fullName);
+            $isIdle = self::isIdleMethodName($fullName);
             if ($source !== 'unknown' && $selfPercent > 0.0) {
                 $sourceSelfSums[$source] = ($sourceSelfSums[$source] ?? 0.0) + $selfPercent;
             }
-
-            usort($directCallees, static fn (array $a, array $b): int => $b['totalPercent'] <=> $a['totalPercent']);
-            $omittedCallees = max(0, count($directCallees) - 10);
-            $topCallees = array_slice($directCallees, 0, 10);
 
             $nodeRecord = [
                 'id' => $nodeId,
@@ -1443,25 +1500,27 @@ final class SparkNormalizer
                 'depth' => $depth,
                 'className' => $className,
                 'methodName' => $methodName,
-                'descriptor' => $descriptor,
                 'name' => $fullName,
-                'packageName' => $className,
-                'lineNumber' => $lineNumber,
                 'source' => $source,
                 'sourceKind' => $sourceKind,
-                'percent' => $totalPercent,
                 'totalPercent' => $totalPercent,
                 'selfPercent' => $selfPercent,
                 'totalValue' => round($totalValue, 3),
                 'selfValue' => round($selfValue, 3),
-                'msPerTick' => $msPerTick,
-                'selfMsPerTick' => $selfMsPerTick,
                 'isIdle' => $isIdle,
-                'callPath' => $currentPath,
-                'callees' => $topCallees,
-                'omittedCallees' => $omittedCallees,
-                'windowWeights' => $windowWeights,
             ];
+            if ($descriptor !== '') {
+                $nodeRecord['descriptor'] = $descriptor;
+            }
+            if ($lineNumber !== null) {
+                $nodeRecord['lineNumber'] = $lineNumber;
+            }
+            if ($msPerTick !== null) {
+                $nodeRecord['msPerTick'] = $msPerTick;
+            }
+            if ($selfMsPerTick !== null) {
+                $nodeRecord['selfMsPerTick'] = $selfMsPerTick;
+            }
 
             if (count($flatNodes) < self::MAX_INDEXED_NODES) {
                 $flatNodes[] = $nodeRecord;
@@ -1476,22 +1535,32 @@ final class SparkNormalizer
 
             $treeNode = [
                 'id' => $nodeId,
-                'parentId' => $parentId,
                 'name' => $fullName,
                 'className' => $className,
                 'methodName' => $methodName,
-                'descriptor' => $descriptor,
-                'lineNumber' => $lineNumber,
                 'source' => $source,
                 'sourceKind' => $sourceKind,
                 'totalPercent' => $totalPercent,
                 'selfPercent' => $selfPercent,
                 'totalValue' => round($totalValue, 3),
                 'selfValue' => round($selfValue, 3),
-                'msPerTick' => $msPerTick,
-                'windowWeights' => $windowWeights,
                 'children' => $childTreeNodes,
             ];
+            if ($parentId !== null) {
+                $treeNode['parentId'] = $parentId;
+            }
+            if ($descriptor !== '') {
+                $treeNode['descriptor'] = $descriptor;
+            }
+            if ($lineNumber !== null) {
+                $treeNode['lineNumber'] = $lineNumber;
+            }
+            if ($msPerTick !== null) {
+                $treeNode['msPerTick'] = $msPerTick;
+            }
+            if ($windowWeights !== []) {
+                $treeNode['windowWeights'] = $windowWeights;
+            }
 
             return [
                 'treeNode' => $treeNode,
@@ -1502,7 +1571,7 @@ final class SparkNormalizer
 
         $rawTrees = [];
         foreach ($rootSpecs as $spec) {
-            $res = $walk($spec['node'], $spec['poolIdx'], null, 0, [], [], []);
+            $res = $walk($spec['node'], $spec['poolIdx'], null, 0, [], []);
             if ($res['treeNode'] !== null) {
                 $rawTrees[] = $res['treeNode'];
             }
@@ -1514,8 +1583,17 @@ final class SparkNormalizer
             $flatNodes,
             static fn (array $n): bool => !$n['isIdle'] && $n['selfPercent'] > 0.0
         ));
+        $activeValue = 0.0;
+        foreach ($nonIdleNodes as $n) {
+            $activeValue += (float) $n['selfValue'];
+        }
+        $activePercent = $threadTotalValue > 0.0
+            ? round(min(100.0, ($activeValue / $threadTotalValue) * 100.0), 2)
+            : 0.0;
+        $idleOnly = $nonIdleNodes === [] || $activePercent < 0.5;
+
         usort($nonIdleNodes, static fn (array $a, array $b): int => [$b['selfPercent'], $b['totalPercent']] <=> [$a['selfPercent'], $a['totalPercent']]);
-        $topSelfMethods = array_slice($nonIdleNodes, 0, 30);
+        $topSelfMethods = array_slice($nonIdleNodes, 0, 20);
         foreach ($topSelfMethods as &$topMethod) {
             $frames = $nodePathFrames[$topMethod['id']] ?? [];
             $topMethod['attributionPath'] = $this->buildAttributionPath($frames, (float) $topMethod['selfPercent']);
@@ -1524,32 +1602,36 @@ final class SparkNormalizer
 
         $inclusiveSorted = $flatNodes;
         usort($inclusiveSorted, static fn (array $a, array $b): int => [$b['totalPercent'], $b['selfPercent']] <=> [$a['totalPercent'], $a['selfPercent']]);
-        $topInclusiveMethods = array_slice($inclusiveSorted, 0, 30);
+        $topInclusiveMethods = array_slice($inclusiveSorted, 0, 15);
 
-        // 精简交互树：若节点过多则裁去微弱尾部分支，控制序列化体积
-        $totalTreeNodes = count($flatNodes);
-        $minPercentForTree = $totalTreeNodes > self::MAX_UI_TREE_NODES ? 0.1 : 0.0;
-        $prunedTree = $this->pruneInteractiveTree($rawTrees, $minPercentForTree, 0);
+        $methodCount = count($flatNodes);
+        $maxTreeNodes = ($threadType === 'main' || $threadType === 'render')
+            ? self::MAX_UI_TREE_NODES_CORE
+            : self::MAX_UI_TREE_NODES_WORKER;
+        $prunedTree = $this->pruneInteractiveTree($rawTrees, $maxTreeNodes);
 
         $computedSources = $treeIncomplete
             ? ['sources' => [], 'sourceBreakdown' => []]
             : $this->computeTreeSourceMetrics($rawTrees, $sourceSelfSums, $nonIdleNodes);
 
+        unset($flatNodes, $inclusiveSorted, $rawTrees, $nodePathFrames);
+
         return [
             'name' => $threadName,
             'type' => $threadType,
             'totalValue' => round($threadTotalValue, 3),
-            'methodCount' => count($flatNodes),
-            'indexedNodeCount' => count($flatNodes),
+            'activePercent' => $activePercent,
+            'idleOnly' => $idleOnly,
+            '_activeValue' => round($activeValue, 3),
+            'methodCount' => $methodCount,
+            'indexedNodeCount' => $methodCount,
             'indexTruncated' => $indexTruncated,
-            'truncated' => $indexTruncated || count($flatNodes) > 30,
+            'truncated' => $indexTruncated || $methodCount > 30,
             'treeIncomplete' => $treeIncomplete,
             'topSelfMethods' => $topSelfMethods,
             'topInclusiveMethods' => $topInclusiveMethods,
-            'topMethods' => $topInclusiveMethods,
             'sources' => $computedSources['sources'],
             'sourceBreakdown' => $computedSources['sourceBreakdown'],
-            'nodes' => $flatNodes,
             'tree' => $prunedTree,
         ];
     }
@@ -1691,7 +1773,7 @@ final class SparkNormalizer
         return 'unknown';
     }
 
-    private function isIdleMethod(string $fullName): bool
+    public static function isIdleMethodName(string $fullName): bool
     {
         foreach (self::IDLE_METHOD_PREFIXES as $prefix) {
             if (str_starts_with($fullName, $prefix)) {
@@ -1699,6 +1781,26 @@ final class SparkNormalizer
             }
         }
         return false;
+    }
+
+    /**
+     * @param array<string, mixed> $thread
+     */
+    private function threadSortPriority(array $thread, string $platformType): int
+    {
+        $type = (string) ($thread['type'] ?? 'worker');
+        $primaryCore = $platformType === 'client' ? 'render' : 'main';
+        $secondaryCore = $platformType === 'client' ? 'main' : 'render';
+        if ($type === $primaryCore) {
+            return 0;
+        }
+        if ($type === $secondaryCore) {
+            return 1;
+        }
+        if (empty($thread['idleOnly'])) {
+            return 2;
+        }
+        return 3;
     }
 
     /**
@@ -1724,7 +1826,63 @@ final class SparkNormalizer
      * @param list<array<string, mixed>> $nodes
      * @return list<array<string, mixed>>
      */
-    private function pruneInteractiveTree(array $nodes, float $minPercent, int $depth): array
+    private function pruneInteractiveTree(array $nodes, int $maxNodes): array
+    {
+        $filtered = $this->filterTreeBranches($nodes, 0);
+        if ($filtered === [] || $maxNodes <= 0) {
+            return [];
+        }
+
+        if ($this->countTreeNodes($filtered) <= $maxNodes) {
+            return $filtered;
+        }
+
+        // 按 totalPercent 优先的预算裁剪，避免单条深分支耗尽核心或活跃线程节点配额
+        $queue = new \SplPriorityQueue();
+        $order = 0;
+        foreach ($filtered as $root) {
+            $queue->insert(
+                ['node' => $root, 'depth' => 0],
+                [(float) ($root['totalPercent'] ?? 0.0), (float) ($root['selfPercent'] ?? 0.0), 0, -($order++)]
+            );
+        }
+
+        $selectedIds = [];
+        while (!$queue->isEmpty() && count($selectedIds) < $maxNodes) {
+            /** @var array{node: array<string, mixed>, depth: int} $entry */
+            $entry = $queue->extract();
+            $node = $entry['node'];
+            $depth = $entry['depth'];
+            $id = (int) ($node['id'] ?? 0);
+            if ($id <= 0 || isset($selectedIds[$id])) {
+                continue;
+            }
+            $selectedIds[$id] = true;
+
+            foreach (($node['children'] ?? []) as $child) {
+                if (!is_array($child)) {
+                    continue;
+                }
+                $queue->insert(
+                    ['node' => $child, 'depth' => $depth + 1],
+                    [
+                        (float) ($child['totalPercent'] ?? 0.0),
+                        (float) ($child['selfPercent'] ?? 0.0),
+                        -($depth + 1),
+                        -($order++),
+                    ]
+                );
+            }
+        }
+
+        return $this->rebuildSelectedTree($filtered, $selectedIds);
+    }
+
+    /**
+     * @param list<array<string, mixed>> $nodes
+     * @return list<array<string, mixed>>
+     */
+    private function filterTreeBranches(array $nodes, int $depth): array
     {
         if ($depth > 64) {
             return [];
@@ -1737,13 +1895,48 @@ final class SparkNormalizer
             if ($count >= $limit) {
                 break;
             }
-            if ($minPercent > 0.0 && $node['totalPercent'] < $minPercent && $node['selfPercent'] < $minPercent) {
+            if ($depth > 2 && ($node['totalPercent'] ?? 0.0) < 0.1 && ($node['selfPercent'] ?? 0.0) < 0.05) {
                 continue;
             }
             $copy = $node;
-            $copy['children'] = $this->pruneInteractiveTree($node['children'] ?? [], $minPercent, $depth + 1);
+            $copy['children'] = $this->filterTreeBranches($node['children'] ?? [], $depth + 1);
             $result[] = $copy;
             $count++;
+        }
+        return $result;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $nodes
+     */
+    private function countTreeNodes(array $nodes): int
+    {
+        $total = 0;
+        foreach ($nodes as $node) {
+            $total++;
+            if (!empty($node['children']) && is_array($node['children'])) {
+                $total += $this->countTreeNodes($node['children']);
+            }
+        }
+        return $total;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $nodes
+     * @param array<int, true> $selectedIds
+     * @return list<array<string, mixed>>
+     */
+    private function rebuildSelectedTree(array $nodes, array $selectedIds): array
+    {
+        $result = [];
+        foreach ($nodes as $node) {
+            $id = (int) ($node['id'] ?? 0);
+            if (!isset($selectedIds[$id])) {
+                continue;
+            }
+            $copy = $node;
+            $copy['children'] = $this->rebuildSelectedTree($node['children'] ?? [], $selectedIds);
+            $result[] = $copy;
         }
         return $result;
     }

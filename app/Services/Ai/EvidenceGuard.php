@@ -138,14 +138,44 @@ final class EvidenceGuard
             }
         }
 
+        $collectMethodIds = static function (mixed $list) use (&$validStackIndices): void {
+            if (!is_array($list)) {
+                return;
+            }
+            foreach ($list as $item) {
+                if (is_array($item) && isset($item['id']) && is_numeric($item['id'])) {
+                    $validStackIndices[(int) $item['id']] = true;
+                }
+            }
+        };
+
+        $collectMethodIds($topSelf);
+        $collectMethodIds($profiler['topInclusiveMethods'] ?? null);
+        $collectMethodIds($profiler['renderSummary']['topSelfMethods'] ?? null);
+        $collectMethodIds($profiler['serverSummary']['topSelfMethods'] ?? null);
+
         $threads = is_array($profiler['threads'] ?? null) ? $profiler['threads'] : [];
         foreach ($threads as $thread) {
             if (!is_array($thread)) {
                 continue;
             }
-            foreach (($thread['nodes'] ?? []) as $node) {
-                if (is_array($node) && isset($node['id']) && is_numeric($node['id'])) {
+            $collectMethodIds($thread['nodes'] ?? null);
+            $collectMethodIds($thread['topSelfMethods'] ?? null);
+            $collectMethodIds($thread['topInclusiveMethods'] ?? null);
+
+            $stack = is_array($thread['tree'] ?? null) ? array_values($thread['tree']) : [];
+            while ($stack !== []) {
+                $node = array_pop($stack);
+                if (!is_array($node)) {
+                    continue;
+                }
+                if (isset($node['id']) && is_numeric($node['id'])) {
                     $validStackIndices[(int) $node['id']] = true;
+                }
+                if (isset($node['children']) && is_array($node['children'])) {
+                    foreach ($node['children'] as $child) {
+                        $stack[] = $child;
+                    }
                 }
             }
         }

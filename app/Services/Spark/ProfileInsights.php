@@ -14,7 +14,7 @@ final class ProfileInsights
      */
     public function scopeMethodsByWindow(array $thread, ?int $windowIndex = null): array
     {
-        $nodes = is_array($thread['nodes'] ?? null) ? $thread['nodes'] : [];
+        $nodes = $this->resolveThreadNodes($thread);
         if ($nodes === []) {
             return [
                 'windowIndex' => $windowIndex,
@@ -219,5 +219,96 @@ final class ProfileInsights
             'windowAvailable' => true,
             'methods' => $methods,
         ];
+    }
+
+    /**
+     * @param array<string, mixed> $thread
+     * @return list<array<string, mixed>>
+     */
+    private function resolveThreadNodes(array $thread): array
+    {
+        if (is_array($thread['nodes'] ?? null) && $thread['nodes'] !== []) {
+            return array_values(array_filter($thread['nodes'], 'is_array'));
+        }
+
+        $tree = is_array($thread['tree'] ?? null) ? $thread['tree'] : [];
+        if ($tree !== []) {
+            $flat = [];
+            $this->flattenTreeNodes($tree, null, 0, $flat);
+            return $flat;
+        }
+
+        $fallback = [];
+        $seenKeys = [];
+        foreach (['topSelfMethods', 'topInclusiveMethods'] as $listKey) {
+            $items = is_array($thread[$listKey] ?? null) ? $thread[$listKey] : [];
+            foreach ($items as $item) {
+                if (!is_array($item)) {
+                    continue;
+                }
+                $dedupKey = isset($item['id'])
+                    ? 'id:' . (int) $item['id']
+                    : 'name:' . (string) ($item['name'] ?? '') . '|' . (string) ($item['descriptor'] ?? '');
+                if (isset($seenKeys[$dedupKey])) {
+                    continue;
+                }
+                $seenKeys[$dedupKey] = true;
+                $fallback[] = $this->normalizeFlatNodeDefaults($item, $item['parentId'] ?? null, (int) ($item['depth'] ?? 0));
+            }
+        }
+
+        return $fallback;
+    }
+
+    /**
+     * @param list<mixed> $nodes
+     * @param list<array<string, mixed>> $flat
+     */
+    private function flattenTreeNodes(array $nodes, ?int $parentId, int $depth, array &$flat): void
+    {
+        foreach ($nodes as $node) {
+            if (!is_array($node)) {
+                continue;
+            }
+            $children = is_array($node['children'] ?? null) ? $node['children'] : [];
+            $copy = $node;
+            unset($copy['children']);
+            $flatNode = $this->normalizeFlatNodeDefaults($copy, $parentId, $depth);
+            $flat[] = $flatNode;
+
+            if ($children !== []) {
+                $nodeId = isset($flatNode['id']) && is_numeric($flatNode['id']) ? (int) $flatNode['id'] : null;
+                $this->flattenTreeNodes($children, $nodeId, $depth + 1, $flat);
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $node
+     * @return array<string, mixed>
+     */
+    private function normalizeFlatNodeDefaults(array $node, ?int $parentId, int $depth): array
+    {
+        $className = (string) ($node['className'] ?? '');
+        $methodName = (string) ($node['methodName'] ?? '');
+        $name = (string) ($node['name'] ?? ($className !== '' && $methodName !== '' ? "{$className}.{$methodName}" : 'unknown'));
+
+        if (!isset($node['depth'])) {
+            $node['depth'] = $depth;
+        }
+        if (!array_key_exists('parentId', $node) && $parentId !== null) {
+            $node['parentId'] = $parentId;
+        }
+        if (!isset($node['windowWeights']) || !is_array($node['windowWeights'])) {
+            $node['windowWeights'] = [];
+        }
+        if (!isset($node['callPath']) || !is_array($node['callPath'])) {
+            $node['callPath'] = [];
+        }
+        if (!isset($node['isIdle'])) {
+            $node['isIdle'] = SparkNormalizer::isIdleMethodName($name);
+        }
+
+        return $node;
     }
 }

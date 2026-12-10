@@ -11,11 +11,16 @@ use App\Support\Uuid;
 
 final class ReportComparisonService
 {
-    private ReportRepository $repository;
+    private ?ReportRepository $repository;
 
     public function __construct(?ReportRepository $repository = null)
     {
-        $this->repository = $repository ?? new ReportRepository();
+        $this->repository = $repository;
+    }
+
+    private function repository(): ReportRepository
+    {
+        return $this->repository ??= new ReportRepository();
     }
 
     /**
@@ -27,8 +32,8 @@ final class ReportComparisonService
             throw new AppException('INVALID_REPORT_QUERY', 'before 与 after 必须为两个不同的有效报告 UUID');
         }
 
-        $beforeRow = $this->repository->findById($beforeId);
-        $afterRow = $this->repository->findById($afterId);
+        $beforeRow = $this->repository()->findById($beforeId);
+        $afterRow = $this->repository()->findById($afterId);
         if ($beforeRow === null || $afterRow === null) {
             throw new AppException('REPORT_NOT_FOUND', '对比报告不存在');
         }

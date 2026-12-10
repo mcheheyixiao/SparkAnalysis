@@ -47,7 +47,8 @@ final class SparkFetcher
     {
         $validCode = UrlParser::validateCode($code);
         $url = 'https://spark.lucko.me/' . $validCode . '?raw=1&full=true';
-        $data = $this->httpClient->getJson($url, $this->timeoutMs, $this->fullMaxBytes);
+        $fullTimeoutMs = min(120000, max(30000, $this->timeoutMs * 3));
+        $data = $this->httpClient->getJson($url, $fullTimeoutMs, $this->fullMaxBytes);
         if ($data === []) {
             throw new AppException('SPARK_RESPONSE_INVALID', 'spark 完整数据为空');
         }
