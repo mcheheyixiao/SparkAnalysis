@@ -221,13 +221,27 @@ SSE（`text/event-stream`）实时进度流接口，前端通过 `EventSource` �
     "completedAt": "2026-12-10T04:40:06Z",
     "normalizedSummary": {
       "schemaVersion": 3,
-      "server": { "platform": "Paper", "minecraftVersion": "1.21.4", "sparkVersion": "1.10.109", "sparkDataVersion": 2, "brand": "Paper" },
+      "server": { "platform": "Paper", "platformType": "server", "minecraftVersion": "1.21.4", "sparkVersion": "1.10.109", "sparkDataVersion": 2, "brand": "Paper" },
       "timing": { "durationSeconds": 120, "numberOfTicks": 2400 },
-      "health": { "tps": {}, "mspt": {}, "cpu": {}, "memory": {}, "gc": { "platform": {}, "system": {} }, "entityDistribution": {} },
-      "profiler": { "mode": "execution", "engine": "async", "interval": { "value": 4000, "unit": "us" }, "windows": [], "threads": [] },
-      "heap": {},
-      "jvmAudit": {},
-      "serverConfigAudit": {}
+      "health": {
+        "tps": {},
+        "mspt": { "mean": 13.8, "median": 13.2, "p95": 18.0, "max": 29.1, "sampleMax": 29.1, "historicalMax5m": 120.7 },
+        "cpu": {},
+        "memory": { "heap": {}, "nonHeap": {}, "pools": [], "allocMBSLast1m": null, "allocMBSLast5m": null, "allocMBSLast15m": null },
+        "gc": { "platform": {}, "system": {} }
+      },
+      "profiler": {
+        "mode": "execution",
+        "engine": "async",
+        "primaryThreadRole": "main",
+        "interval": { "value": 4000, "unit": "us" },
+        "windows": [],
+        "threads": [],
+        "topSelfMethods": [],
+        "sourceBreakdown": [],
+        "omittedIdleThreadCount": 0
+      },
+      "heap": {}
     },
     "ruleAnalysis": { "severity": "high", "summary": "...", "evidence": [], "suspectedCauses": [], "recommendedCommands": [], "limitations": [] },
     "diagnosis": { "version": 2, "runtime": "spikes", "localization": "source_candidate", "evidenceQuality": "sufficient", "headline": "...", "nextStep": "...", "evidence": [], "findings": [], "actions": [], "samplingAdvice": [] },
@@ -235,6 +249,11 @@ SSE（`text/event-stream`）实时进度流接口，前端通过 `EventSource` �
   }
 }
 ```
+
+> **V2 协议字段说明**：
+> - `server.platformType` 为 `'client'` 时，`profiler` 额外返回 `renderSummary` 与 `serverSummary`（`primaryThreadRole` 通常为 `'render'`），且 `Render thread` 节点 `msPerTick` / `selfMsPerTick` 为 `null`。
+> - `profiler.threads` 按核心线程 → 非空闲活跃线程（最多保留 15 条含可交互 `tree`）→ 折叠休眠线程（`idleOnly: true`、`tree: []`，最多保留 30 条并记录 `omittedIdleThreadCount`）排序；不再持久化冗余全量 `nodes`。
+> - `profiler.sourceBreakdown` 与各线程 `sourceBreakdown` 按来源聚合 `inclusivePercent`、`selfPercent`、`category` 与 `topMethods`；`topSelfMethods[]` 附加 `attributionPath` 上游归因链。
 
 ### 5.6 `GET /api/public/reports/:id/markdown`
 
@@ -272,6 +291,10 @@ SSE（`text/event-stream`）实时进度流接口，前端通过 `EventSource` �
 
 - **`GET /api/admin/settings/ai`**：返回 `{ id, provider, baseUrl, hasApiKey, apiKeyMasked, model, temperature, maxTokens, timeoutMs, enabled, updatedAt }`（永不返回明文密钥）。
 - **`PUT /api/admin/settings/ai`**：允许更新字段 `provider`、`baseUrl`、`apiKey`（留空则保留原密文）、`model`、`temperature`（0–2）、`maxTokens`（128–128000）、`timeoutMs`（5000–180000）、`enabled`（启用前必须已配置密钥）。密钥采用 AES-256-GCM 加密存库。
+  - **协议自动路由（`AiProviderFactory`）**：
+    - `provider="anthropic"` 或 `baseUrl` 以 `/messages` 结尾：走 Anthropic `/v1/messages` 协议（`AnthropicMessagesProvider`）。
+    - `provider="commandcode"`（或 `baseUrl` 含 `commandcode.ai`）：当 `model` 含 `claude` 时自动走 `/v1/messages`（使用 `Authorization: Bearer` 认证），OpenAI / DeepSeek / Qwen / Kimi 等其他模型走 `/chat/completions`。
+    - 其他兼容服务（`deepseek` / `openai` / `custom` 等）：走 OpenAI `/chat/completions` 协议。
 - **`POST /api/admin/settings/ai/test`**：可传表单未保存参数（`provider`/`baseUrl`/`apiKey`/`model`/`timeoutMs`）或留空使用已存配置发起真实连通性探测，返回 `{ ok, connected, latencyMs, model, inputTokens, outputTokens }`；失败时自动脱敏密钥后返回错误。
 
 ### 6.5 系统运行参数（13 项白名单）

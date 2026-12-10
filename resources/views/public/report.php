@@ -47,10 +47,20 @@ $id = isset($reportId) ? (string) $reportId : '';
 
     <div class="window-lock-banner" data-slot="window-banner"></div>
 
-    <div class="mc-card section-block">
+    <div id="source-breakdown-card" class="mc-card section-block" style="display:none;">
       <div class="block-head">
         <div>
-          <h2 class="card-title">主线程调用树</h2>
+          <h2 class="card-title" data-slot="source-breakdown-title">模组 / 插件开销排行</h2>
+          <p class="card-sub">按代码来源统计含子调用总占比（Total%）与自身耗时（Self%），点击条目可联动筛选下方调用树。</p>
+        </div>
+      </div>
+      <div data-slot="source-breakdown-panel"></div>
+    </div>
+
+    <div id="call-tree-card" class="mc-card section-block">
+      <div class="block-head">
+        <div>
+          <h2 class="card-title" data-slot="call-tree-title">主线程调用树</h2>
           <p class="card-sub">金色条为方法自身耗时（Self%），蓝色条为含子调用总占比（Total%）。</p>
         </div>
       </div>

@@ -110,12 +110,20 @@
     }
     collectSrc(tree);
 
-    var threadTabs = threads.slice(0, 12).map(function (t, idx) {
+    var threadTabs = threads.slice(0, 20).map(function (t, idx) {
       var labelVal = mode === 'allocation'
         ? ((Number(t.totalValue || 0) / 1048576).toFixed(1) + 'MB')
         : (Math.round(Number(t.totalValue || 0)) + 'ms');
-      return '<button type="button" class="mc-pill-tab ' + (idx === threadIdx ? 'is-active' : '') + '" data-thread-idx="' + idx + '">' +
-        esc(t.name) + ' <span>' + esc(labelVal) + '</span></button>';
+      var isRender = t.type === 'render' || /^render thread$/i.test(t.name || '');
+      var isMain = !isRender && (t.type === 'main' || /server thread/i.test(t.name || ''));
+      var isIdle = !!t.idleOnly;
+      var roleCls = isRender ? ' is-role-render' : (isMain ? ' is-role-main' : '');
+      var idleCls = isIdle ? ' is-idle-thread' : '';
+      var roleBadge = isRender
+        ? '<em class="thread-role-badge role-render">渲染</em>'
+        : (isMain ? '<em class="thread-role-badge role-main">主线程/集成服</em>' : (isIdle ? '<em class="thread-role-badge role-idle">休眠</em>' : ''));
+      return '<button type="button" class="mc-pill-tab' + (idx === threadIdx ? ' is-active' : '') + roleCls + idleCls + '" data-thread-idx="' + idx + '">' +
+        roleBadge + esc(t.name) + ' <span>' + esc(labelVal) + '</span></button>';
     }).join('');
 
     var sourceOptions = Object.keys(sourcesSet).map(function (s) {
@@ -198,6 +206,43 @@
       ? '<div class="mc-alert mc-alert-warn">该线程调用树存在截断或循环引用，部分深层节点已省略，比例仅供参考。</div>'
       : '';
 
+    var hotSrc = (Array.isArray(thread.topSelfMethods) && thread.topSelfMethods.length)
+      ? thread.topSelfMethods
+      : (!thread.idleOnly && profiler && Array.isArray(profiler.topSelfMethods) ? profiler.topSelfMethods : []);
+    var attrMethods = hotSrc.filter(function (m) {
+      return m && m.attributionPath && String(m.attributionPath).trim() !== '';
+    }).slice(0, 5);
+
+    var attrBoxHtml = '';
+    if (attrMethods.length) {
+      var isCollapsed = !!state.attrCollapsed;
+      attrBoxHtml =
+        '<div class="hot-attr-box">' +
+          '<button type="button" class="hot-attr-toggle" id="hot-attr-toggle-btn" aria-expanded="' + (!isCollapsed ? 'true' : 'false') + '">' +
+            '<span>热点归因速览（Top ' + attrMethods.length + ' 自耗时方法与上游调用链）</span>' +
+            '<span class="hot-attr-arrow">' + (isCollapsed ? '展开 ▸' : '收起 ▾') + '</span>' +
+          '</button>' +
+          (isCollapsed ? '' : '<div class="hot-attr-list">' + attrMethods.map(function (m, i) {
+            var srcName = m.source || 'unknown';
+            var srcCls = VANILLA_SOURCES[srcName] ? 'src-vanilla' : 'src-plugin';
+            return '<div class="hot-attr-item">' +
+              '<div class="hot-attr-head">' +
+                '<div class="hot-attr-name-wrap">' +
+                  '<span class="hot-attr-rank">#' + (i + 1) + '</span>' +
+                  '<code class="hot-attr-method">' + esc(m.name || 'unknown') + '</code>' +
+                  '<span class="tree-source-tag ' + srcCls + '">' + esc(srcName) + '</span>' +
+                '</div>' +
+                '<div class="hot-attr-pcts">' +
+                  '<span class="metric-self is-hot">Self ' + Number(m.selfPercent || 0).toFixed(2) + '%</span>' +
+                  '<span class="metric-total">Total ' + Number(m.totalPercent || 0).toFixed(2) + '%</span>' +
+                '</div>' +
+              '</div>' +
+              '<div class="hot-attr-path">归因链：<code>' + esc(m.attributionPath) + '</code></div>' +
+            '</div>';
+          }).join('') + '</div>') +
+        '</div>';
+    }
+
     var bodyHtml = '';
     if (tree.length) {
       var rowsHtml = renderNodes(tree, 0) || '<div class="empty-tip">没有匹配当前筛选条件的方法节点。</div>';
@@ -207,6 +252,19 @@
           '<span class="tree-head-cols"><span>占比条</span><span>Self%</span><span>Total%</span><span>' + (mode === 'allocation' ? '分配量' : 'Tick耗时') + '</span></span>' +
         '</div>' +
         '<div class="tree-body">' + rowsHtml + '</div>';
+    } else if (thread.idleOnly) {
+      var activePct = (thread.activePercent !== null && thread.activePercent !== undefined)
+        ? Number(thread.activePercent).toFixed(2) + '%'
+        : null;
+      bodyHtml =
+        '<div class="tree-idle-notice">' +
+          '<div class="tree-idle-title">该线程在采样期间全为等待/休眠，已折叠以减小报告体积</div>' +
+          '<div class="tree-idle-meta">' +
+            '<span>线程：<code>' + esc(thread.name || '-') + '</code></span>' +
+            (activePct !== null ? '<span>非空闲占比：<b>' + esc(activePct) + '</b></span>' : '') +
+            (thread.methodCount ? '<span>原始采样节点：' + esc(thread.methodCount) + '</span>' : '') +
+          '</div>' +
+        '</div>';
     } else if (Array.isArray(thread.topSelfMethods) && thread.topSelfMethods.length) {
       bodyHtml =
         '<div class="table-scroll"><table class="mc-table"><thead><tr><th>方法</th><th>来源</th><th>Self%</th><th>Total%</th></tr></thead><tbody>' +
@@ -234,6 +292,7 @@
         '</div>' +
       '</div>' +
       sourcesHtml +
+      attrBoxHtml +
       bodyHtml;
 
     window.SparkApp.qsa('[data-thread-idx]', container).forEach(function (btn) {
@@ -291,6 +350,14 @@
       resetBtn.addEventListener('click', function () {
         state.expandedNodes = {};
         autoExpandTop(tree, state.expandedNodes, 2);
+        onChange();
+      });
+    }
+
+    var attrBtn = window.SparkApp.qs('#hot-attr-toggle-btn', container);
+    if (attrBtn) {
+      attrBtn.addEventListener('click', function () {
+        state.attrCollapsed = !state.attrCollapsed;
         onChange();
       });
     }

@@ -10,6 +10,7 @@
     treeSearch: '',
     treeSource: 'all',
     expandedNodes: {},
+    attrCollapsed: false,
     activeAuditTab: 'jvm',
     chartSeries: { tps: true, msptMedian: true, msptMax: true, cpu: false }
   };
@@ -55,6 +56,7 @@
     }
 
     var metaSlot = window.SparkApp.qs('#report-meta-slot');
+    var isClient = server.platformType === 'client';
     if (metaSlot) {
       var pieces = [
         server.platform ? esc(server.platform) + (server.minecraftVersion ? ' ' + esc(server.minecraftVersion) : '') : '',
@@ -66,8 +68,18 @@
       metaSlot.innerHTML =
         '<span class="mc-badge badge-' + esc(r.severity || 'normal') + '">' + esc(window.SparkApp.severityLabel(r.severity)) + '</span>' +
         '<span class="mc-badge badge-muted">' + esc((r.reportType || 'unknown').toUpperCase()) + '</span>' +
+        (isClient ? '<span class="mc-badge badge-client">CLIENT</span>' : '') +
         '<code class="code-tag">' + esc(r.sparkCode || '') + '</code>' +
         '<span>' + pieces.join(' · ') + '</span>';
+    }
+
+    var treeTitleEl = window.SparkApp.qs('[data-slot="call-tree-title"]');
+    if (treeTitleEl) {
+      treeTitleEl.textContent = isClient ? '线程调用树（渲染 / 集成服务端）' : '主线程调用树';
+    }
+    var sbTitleEl = window.SparkApp.qs('[data-slot="source-breakdown-title"]');
+    if (sbTitleEl) {
+      sbTitleEl.textContent = isClient ? '模组 / 原版开销排行' : '模组 / 插件开销排行';
     }
 
     var hlEl = window.SparkApp.qs('[data-slot="diag-headline"]');
@@ -115,6 +127,8 @@
     var slot = window.SparkApp.qs('[data-slot="kpi-grid"]');
     if (!slot) return;
     var norm = state.report.normalizedSummary || {};
+    var server = norm.server || {};
+    var isClient = server.platformType === 'client';
     var health = norm.health || {};
     var tps = health.tps || {};
     var mspt = health.mspt || {};
@@ -127,10 +141,16 @@
 
     var tpsVal = tps.latest !== null && tps.latest !== undefined ? tps.latest : tps.mean;
     var cpu1m = cpu.processUsage ? cpu.processUsage.last1m : null;
+    var sampleMax = (mspt.sampleMax !== null && mspt.sampleMax !== undefined && !isNaN(Number(mspt.sampleMax))) ? Number(mspt.sampleMax) : null;
+    var histMax5m = (mspt.historicalMax5m !== null && mspt.historicalMax5m !== undefined && !isNaN(Number(mspt.historicalMax5m))) ? Number(mspt.historicalMax5m) : null;
+    var spikeVal = sampleMax !== null ? sampleMax : mspt.max;
+    var spikeSub = (histMax5m !== null && histMax5m >= 100 && sampleMax !== null && sampleMax < 50)
+      ? ('采样峰值 ' + fmt(sampleMax, 1, 'ms') + ' · 5m 历史峰值 ' + fmt(histMax5m, 1, 'ms'))
+      : ('中位数 ' + fmt(mspt.median, 1, 'ms'));
 
     var cards = [
       {
-        label: '实时 / 均值 TPS',
+        label: isClient ? '集成服 TPS' : '实时 / 均值 TPS',
         value: fmt(tpsVal, 2),
         sub: tps.last5m !== null && tps.last5m !== undefined ? ('5m均值 ' + fmt(tps.last5m, 2) + ' / 满分 20.0') : '满分 20.00',
         status: statusFromThreshold(tpsVal, 19.2, 18.0, true)
@@ -143,9 +163,9 @@
       },
       {
         label: 'MSPT 最大尖刺',
-        value: fmt(mspt.max, 1, 'ms'),
-        sub: '中位数 ' + fmt(mspt.median, 1, 'ms'),
-        status: statusFromThreshold(mspt.max, 100, 200, false)
+        value: fmt(spikeVal, 1, 'ms'),
+        sub: spikeSub,
+        status: statusFromThreshold(spikeVal, 100, 200, false)
       },
       {
         label: 'JVM 堆内存占用',
@@ -180,10 +200,117 @@
     }).join('');
   }
 
+  function sourceCategoryMeta(category, isClient) {
+    if (category === 'mod_or_plugin') return { label: isClient ? '模组' : '模组/插件', cls: 'sb-cat-mod' };
+    if (category === 'vanilla') return { label: '原版', cls: 'sb-cat-vanilla' };
+    if (category === 'loader') return { label: '加载器', cls: 'sb-cat-loader' };
+    if (category === 'jvm') return { label: 'JVM', cls: 'sb-cat-vanilla' };
+    if (category === 'library') return { label: '依赖库', cls: 'sb-cat-vanilla' };
+    return { label: '未归类', cls: 'sb-cat-vanilla' };
+  }
+
+  function renderSourceBreakdown() {
+    var card = window.SparkApp.qs('#source-breakdown-card');
+    var slot = window.SparkApp.qs('[data-slot="source-breakdown-panel"]');
+    if (!card || !slot) return;
+
+    var esc = window.SparkApp.esc;
+    var norm = (state.report && state.report.normalizedSummary) || {};
+    var isClient = norm.server && norm.server.platformType === 'client';
+    var profiler = norm.profiler || {};
+    var threads = Array.isArray(profiler.threads) ? profiler.threads : [];
+    var activeThread = threads.length
+      ? threads[Math.min(state.selectedThreadIndex || 0, threads.length - 1)]
+      : null;
+
+    var list = (activeThread && Array.isArray(activeThread.sourceBreakdown) && activeThread.sourceBreakdown.length)
+      ? activeThread.sourceBreakdown
+      : (Array.isArray(profiler.sourceBreakdown) ? profiler.sourceBreakdown : []);
+    if (!list.length && isClient) {
+      if (profiler.renderSummary && Array.isArray(profiler.renderSummary.sourceBreakdown) && profiler.renderSummary.sourceBreakdown.length) {
+        list = profiler.renderSummary.sourceBreakdown;
+      } else if (profiler.serverSummary && Array.isArray(profiler.serverSummary.sourceBreakdown)) {
+        list = profiler.serverSummary.sourceBreakdown;
+      }
+    }
+
+    if (!list.length) {
+      card.style.display = 'none';
+      slot.innerHTML = '';
+      return;
+    }
+
+    card.style.display = 'block';
+    var topList = list.slice(0, 10);
+    var filterBar = state.treeSource !== 'all'
+      ? '<div class="sb-filter-tip"><span>当前调用树已筛选来源：<code>' + esc(state.treeSource) + '</code></span>' +
+        '<button type="button" class="mc-btn mc-btn-secondary mc-btn-sm" id="sb-clear-filter-btn">清除筛选</button></div>'
+      : '';
+
+    slot.innerHTML = filterBar + '<div class="source-breakdown-list">' + topList.map(function (item, idx) {
+      var src = String(item.source || item.name || 'unknown');
+      var inclusive = Number(item.inclusivePercent !== undefined ? item.inclusivePercent : (item.totalPercent || 0));
+      var selfPct = Number(item.selfPercent || 0);
+      var cat = sourceCategoryMeta(item.category, isClient);
+      var isActive = state.treeSource === src;
+      var methods = Array.isArray(item.topMethods) ? item.topMethods : [];
+      var methodsText = methods.length
+        ? methods.slice(0, 3).map(function (m) {
+            return '<code>' + esc(m.name || '') + '</code> <span class="sb-m-pct">' + Number(m.selfPercent || 0).toFixed(1) + '%</span>';
+          }).join(' · ')
+        : '<span class="sb-m-empty">无独立自耗时代表方法</span>';
+
+      return '<button type="button" class="sb-row ' + (isActive ? 'is-active' : '') + '" data-sb-source="' + esc(src) + '">' +
+        '<div class="sb-rank">#' + (idx + 1) + '</div>' +
+        '<div class="sb-main">' +
+          '<div class="sb-head">' +
+            '<div class="sb-title-wrap">' +
+              '<strong class="sb-name">' + esc(src) + '</strong>' +
+              '<span class="sb-cat ' + esc(cat.cls) + '">' + esc(cat.label) + '</span>' +
+            '</div>' +
+            '<div class="sb-nums">' +
+              '<span class="sb-num-self">Self <b>' + selfPct.toFixed(2) + '%</b></span>' +
+              '<span class="sb-num-total">Total <b>' + inclusive.toFixed(2) + '%</b></span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="sb-bar-track" title="总占比 ' + inclusive.toFixed(2) + '% / 自身占比 ' + selfPct.toFixed(2) + '%">' +
+            '<div class="sb-bar-total" style="width:' + Math.min(100, Math.max(0, inclusive)) + '%"></div>' +
+            '<div class="sb-bar-self" style="width:' + Math.min(100, Math.max(0, selfPct)) + '%"></div>' +
+          '</div>' +
+          '<div class="sb-methods">' + methodsText + '</div>' +
+        '</div>' +
+      '</button>';
+    }).join('') + '</div>';
+
+    var clearBtn = window.SparkApp.qs('#sb-clear-filter-btn', slot);
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function () {
+        state.treeSource = 'all';
+        renderTimelineAndTree();
+      });
+    }
+
+    window.SparkApp.qsa('[data-sb-source]', slot).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var target = btn.getAttribute('data-sb-source') || 'all';
+        state.treeSource = (state.treeSource === target) ? 'all' : target;
+        renderTimelineAndTree();
+        if (state.treeSource !== 'all') {
+          var treeCard = window.SparkApp.qs('#call-tree-card');
+          if (treeCard && typeof treeCard.scrollIntoView === 'function') {
+            treeCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        }
+      });
+    });
+  }
+
   function renderTimelineAndTree() {
     var norm = state.report.normalizedSummary || {};
     var windows = (norm.metrics && Array.isArray(norm.metrics.windows)) ? norm.metrics.windows : [];
     var profiler = norm.profiler || {};
+
+    renderSourceBreakdown();
 
     var chartSlot = window.SparkApp.qs('[data-slot="timeline-chart"]');
     if (chartSlot) {
@@ -235,6 +362,7 @@
 
     var esc = window.SparkApp.esc;
     var norm = state.report.normalizedSummary || {};
+    var isClient = norm.server && norm.server.platformType === 'client';
     var rule = state.report.ruleAnalysis || {};
     var sys = norm.systemStatistics || {};
     var audit = rule.jvmConfigAudit || {};
@@ -242,7 +370,7 @@
 
     var tabs = [
       { id: 'jvm', label: 'JVM 与 GC 双口径' },
-      { id: 'config', label: '服务端配置审计' },
+      { id: 'config', label: isClient ? '运行配置审计' : '服务端配置审计' },
       { id: 'entity', label: '实体与高密度区块' },
       { id: 'heap', label: 'Heap 堆大户' }
     ];
@@ -260,11 +388,80 @@
 
     if (state.activeAuditTab === 'jvm') {
       var java = sys.java || {};
+      var jvmInfo = sys.jvm || {};
       var os = sys.os || {};
       var cpu = sys.cpu || {};
       var phys = (sys.memory && sys.memory.physical) || {};
+      var memHealth = (norm.health && norm.health.memory) || {};
       var gc = (norm.health && norm.health.gc) || {};
       var jvmChecks = checks.filter(function (c) { return c.category === 'jvm'; });
+      var vmLabel = java.vmName || jvmInfo.name || '';
+
+      function resolveAllocMbs(winKey, bpsKey, mbsKey) {
+        if (memHealth[mbsKey] !== null && memHealth[mbsKey] !== undefined && !isNaN(Number(memHealth[mbsKey]))) {
+          return Number(memHealth[mbsKey]);
+        }
+        if (memHealth[bpsKey] !== null && memHealth[bpsKey] !== undefined && !isNaN(Number(memHealth[bpsKey]))) {
+          return Number(memHealth[bpsKey]) / 1048576;
+        }
+        if (memHealth.allocationRate && memHealth.allocationRate[winKey] !== null && memHealth.allocationRate[winKey] !== undefined && !isNaN(Number(memHealth.allocationRate[winKey]))) {
+          return Number(memHealth.allocationRate[winKey]) / 1048576;
+        }
+        return null;
+      }
+
+      var alloc1m = resolveAllocMbs('last1m', 'allocBpsLast1m', 'allocMBSLast1m');
+      var alloc5m = resolveAllocMbs('last5m', 'allocBpsLast5m', 'allocMBSLast5m');
+      var alloc15m = resolveAllocMbs('last15m', 'allocBpsLast15m', 'allocMBSLast15m');
+      var hasAllocData = alloc1m !== null || alloc5m !== null || alloc15m !== null;
+      var allocHtml =
+        '<h4 class="sub-heading">内存分配速率（Allocation Rate）</h4>' +
+        '<div class="alloc-rate-grid">' +
+          '<div class="alloc-rate-card"><span>1 分钟均值</span><strong>' + (alloc1m !== null ? fmt(alloc1m, 2, ' MB/s') : '未上报') + '</strong></div>' +
+          '<div class="alloc-rate-card"><span>5 分钟均值</span><strong>' + (alloc5m !== null ? fmt(alloc5m, 2, ' MB/s') : '未上报') + '</strong></div>' +
+          '<div class="alloc-rate-card"><span>15 分钟均值</span><strong>' + (alloc15m !== null ? fmt(alloc15m, 2, ' MB/s') : '未上报') + '</strong></div>' +
+        '</div>' +
+        (hasAllocData ? '' : '<div class="alloc-rate-note">当前 Spark 采样未携带堆内存分配速率指标。</div>');
+
+      var pools = Array.isArray(memHealth.pools) ? memHealth.pools : [];
+      var poolsHtml = '';
+      if (pools.length) {
+        poolsHtml =
+          '<h4 class="sub-heading">JVM 内存池使用率</h4>' +
+          '<div class="pool-list">' +
+          pools.map(function (p) {
+            var usageObj = p.usage || {};
+            var usedMB = (p.usedMB !== null && p.usedMB !== undefined)
+              ? Number(p.usedMB)
+              : ((usageObj.used !== null && usageObj.used !== undefined) ? Number(usageObj.used) / 1048576 : null);
+            var maxMB = (p.maxMB !== null && p.maxMB !== undefined && Number(p.maxMB) > 0)
+              ? Number(p.maxMB)
+              : ((usageObj.max !== null && usageObj.max !== undefined && Number(usageObj.max) > 0) ? Number(usageObj.max) / 1048576 : null);
+            var committedMB = (p.committedMB !== null && p.committedMB !== undefined)
+              ? Number(p.committedMB)
+              : ((usageObj.committed !== null && usageObj.committed !== undefined) ? Number(usageObj.committed) / 1048576 : null);
+            var pct = (p.usagePercent !== null && p.usagePercent !== undefined)
+              ? Number(p.usagePercent)
+              : ((usedMB !== null && maxMB !== null && maxMB > 0) ? (usedMB / maxMB) * 100 : null);
+
+            var fillCls = pct !== null ? (pct >= 90 ? 'is-high' : (pct >= 75 ? 'is-warn' : 'is-ok')) : 'is-muted';
+            var detailStr = '未上报明细';
+            if (usedMB !== null && maxMB !== null && maxMB > 0) {
+              detailStr = fmt(usedMB, 1, ' MB') + ' / ' + fmt(maxMB, 1, ' MB') + ' (' + fmt(pct, 1, '%') + ')';
+            } else if (usedMB !== null) {
+              detailStr = '已用 ' + fmt(usedMB, 1, ' MB') + (committedMB !== null ? ' / 已提交 ' + fmt(committedMB, 1, ' MB') : '');
+            } else if (committedMB !== null) {
+              detailStr = '已提交 ' + fmt(committedMB, 1, ' MB');
+            }
+            var barPct = pct !== null ? Math.min(100, Math.max(0, pct)) : 0;
+
+            return '<div class="pool-item">' +
+              '<div class="pool-head"><span class="pool-name">' + esc(p.name || 'Memory Pool') + '</span><span class="pool-val">' + esc(detailStr) + '</span></div>' +
+              '<div class="pool-bar-track"><div class="pool-bar-fill ' + fillCls + '" style="width:' + barPct.toFixed(1) + '%"></div></div>' +
+            '</div>';
+          }).join('') +
+          '</div>';
+      }
 
       var collectorsHtml = '';
       var allCols = [];
@@ -291,10 +488,12 @@
 
       bodySlot.innerHTML =
         '<div class="audit-meta-grid">' +
-          '<div><span class="meta-k">Java / OS</span><span class="meta-v">' + esc(java.version || '-') + ' · ' + esc(os.name || '-') + ' ' + esc(os.arch || '') + '</span></div>' +
+          '<div><span class="meta-k">Java / OS</span><span class="meta-v">' + esc(java.version || '-') + (vmLabel ? ' (' + esc(vmLabel) + ')' : '') + ' · ' + esc(os.name || '-') + ' ' + esc(os.arch || '') + '</span></div>' +
           '<div><span class="meta-k">CPU / 物理内存</span><span class="meta-v">' + esc(cpu.modelName || (cpu.threads ? cpu.threads + ' 核' : '-')) + ' · ' + fmt(phys.totalMB, 0, ' MB') + '</span></div>' +
           '<div class="span-full"><span class="meta-k">JVM 启动参数</span><code class="meta-code">' + esc((java.vmArgs || []).join(' ') || '未上报 vmArgs') + '</code></div>' +
         '</div>' +
+        allocHtml +
+        poolsHtml +
         '<div class="audit-list">' +
         (jvmChecks.length ? jvmChecks.map(renderAuditCheckItem).join('') : '<div class="empty-tip">未触发 JVM 启动参数异常规则。</div>') +
         '</div>' +

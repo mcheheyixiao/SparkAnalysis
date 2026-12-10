@@ -28,8 +28,13 @@
 
 ## 核心能力与 `lucko/spark` 协议对齐
 
-- **双端点安全抓取**：默认拉取 `?raw=1` 元数据，识别为 `sampler` / `heap` / `unknown` 时自动补充拉取 `?raw=1&full=true`（`sampler` 获取完整调用树与 `childrenRefs`，`heap` 获取 `HeapData.entries` 类直方图）。
-- **全树自耗时（Self%）索引**：严格剥离 `Unsafe.park` / `LockSupport.park` / `epollWait` 等空闲等待帧，按 `methodSources -> lineSources -> classSources -> 包名` 优先级归因来源，支持交互式线程切换、按窗口权重重算与搜索筛选。
+- **双端点安全抓取**：默认拉取 `?raw=1` 元数据，识别为 `sampler` / `heap` / `unknown` 时自动补充拉取 `?raw=1&full=true`（HTTP 请求支持 `gzip`/`deflate`/`br` 自动解压，并在解压流阶段校验字节上限；`full=true` 拉取超时自适应放大至 `30s–120s`）。
+- **V2 深度解析（Mixin 归因 + 客户端双线程 + 体积瘦身）**：
+  - **Mixin 来源归因**：先查 `methodSources` / `lineSources`，命中通用源或缺失具体来源时识别标准 Mixin/MixinExtras 合成方法（如 `handler$zoc000$iris$injectMidBlock` → `iris`、`wrapMethod$...$render_profiler$...` → `render_profiler`）。
+  - **客户端双线程识别**：自动识别 `platformType === 'client'`，区分 `Render thread`（渲染线程，`msPerTick` 置空避免服务端 TPS 误除）与 `Server thread`（集成服务端），输出 `primaryThreadRole`、`renderSummary` / `serverSummary`，前端调用树与报告均切换为双视角展示。
+  - **全树热点与模组聚合排行**：剥离 `Unsafe.park` / `LockSupport.park` / `epollWait` 等空闲等待帧，生成 `sourceBreakdown`（模组/插件含子调用与自身耗时排行及代表方法）与 `topSelfMethods[].attributionPath`（过滤样板帧的上游归因链）。
+  - **MSPT 双口径与报告瘦身**：区分 `sampleMax`（本次采样窗口峰值）与 `historicalMax5m`（采样前 5 分钟历史峰值），避免历史瞬时波动误判；按活跃度排序线程、折叠 `idleOnly` 休眠线程、对 `tree` 节点做预算裁剪与稀疏 `windowWeights` 压缩，显著缩减大报告存储体积。
+- **双协议 AI 路由与防幻觉校对**：原生支持 OpenAI `/chat/completions` 与 Anthropic `/v1/messages`（含 Command Code 智能路由），配合 `EvidenceGuard` 强制核验 `evidence_id`、栈编号与实测误差 `< 0.15`；AI 未启用或校验失败时平滑降级为纯规则中文报告。
 - **GC 双口径分离**：严格区分 `platformStatistics.gc`（采样期/开服后增量）与 `systemStatistics.gc`（JVM 启动累计 `uptime`），绝不将累计 GC 误判为当前卡顿主因。
 - **JVM 与服务端配置审计**：自动审计 `-Xms/-Xmx` 对齐、物理内存超配、Swap 占用、G1/ZGC 标志，以及 `server.properties`、`paper-world-defaults.yml`、`spigot.yml`、`bukkit.yml`、`purpur.yml` 关键阈值。
 - **AI 反幻觉校对（EvidenceGuard）**：强制 AI 仅引用真实 `evidence_id`、有效栈编号与绝对误差 `< 0.15` 的实测数值；AI 未启用或校验失败时自动平滑降级为纯规则中文报告。
@@ -224,7 +229,10 @@ php database/seed.php --init-schema
 
 1. 浏览器访问 `https://<你的域名>/admin/login`，使用 `.env` 中的默认管理员账号密码登录。
 2. 立即进入「修改密码」更换默认密码。
-3. 进入「AI 配置」，填写 DeepSeek 或其他 OpenAI 兼容端点、模型名称与 API Key，点击「测试连通性」验证通过后开启启用开关即可。
+3. 进入「AI 配置」，填写模型服务参数并点击「测试连通性」验证通过后开启启用开关即可：
+   - **OpenAI / DeepSeek / Qwen / Kimi 等兼容服务**：选择对应服务商或 `custom`，自动请求 `/chat/completions`。
+   - **Anthropic 原生接口**：选择 `anthropic`（或 Base URL 以 `/messages` 结尾），自动请求 `/v1/messages`（使用 `x-api-key` 与 `anthropic-version` 请求头）。
+   - **Command Code（`commandcode`）**：填写 Command Code 网关地址与统一 API Key；当模型名包含 `claude` 时自动路由至 `/v1/messages`（携带 `Authorization: Bearer` 认证），OpenAI / DeepSeek / Qwen / Kimi 等其他模型自动路由至 `/chat/completions`。
 
 ## 相关文档
 

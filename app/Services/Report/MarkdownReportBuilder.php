@@ -109,7 +109,7 @@ final class MarkdownReportBuilder
 
         $this->appendVerifiedFactsSection($lines, $normalized, $ruleAnalysis);
         $this->appendCallStackSection($lines, $normalized);
-        $this->appendAuditSection($lines, $ruleAnalysis);
+        $this->appendAuditSection($lines, $normalized, $ruleAnalysis);
         $this->appendCommandsAndLimitations($lines, $ruleAnalysis, $aiResult);
 
         return self::normalizeMarkdownReport(implode("\n", $lines));
@@ -175,8 +175,9 @@ final class MarkdownReportBuilder
 
         $this->appendVerifiedFactsSection($lines, $normalized, $ruleAnalysis);
         $this->appendCallStackSection($lines, $normalized);
-        $this->appendAuditSection($lines, $ruleAnalysis);
+        $this->appendAuditSection($lines, $normalized, $ruleAnalysis);
 
+        $isClient = ($normalized['server']['platformType'] ?? '') === 'client';
         $actions = is_array($diagnosis['actions'] ?? null) ? $diagnosis['actions'] : [];
         if ($actions !== []) {
             $lines[] = '## 行动建议';
@@ -189,7 +190,7 @@ final class MarkdownReportBuilder
                     '%d. **%s**（位置：%s，风险：`%s`）',
                     (int) ($action['priority'] ?? 1),
                     (string) ($action['title'] ?? ''),
-                    (string) ($action['location'] ?? '服务端'),
+                    (string) ($action['location'] ?? ($isClient ? '客户端' : '服务端')),
                     (string) ($action['risk'] ?? 'low')
                 );
                 foreach (($action['steps'] ?? []) as $step) {
@@ -229,11 +230,13 @@ final class MarkdownReportBuilder
         $server = is_array($normalized['server'] ?? null) ? $normalized['server'] : [];
         $timing = is_array($normalized['timing'] ?? null) ? $normalized['timing'] : [];
         $health = is_array($normalized['health'] ?? null) ? $normalized['health'] : [];
+        $isClient = ($server['platformType'] ?? '') === 'client';
 
         $lines[] = '## 已核验基础运行数据';
         $lines[] = '';
         $lines[] = sprintf(
-            '- **服务端与版本**：%s / MC %s / spark %s（数据格式 v%s）',
+            '- **%s**：%s / MC %s / spark %s（数据格式 v%s）',
+            $isClient ? '客户端与版本' : '服务端与版本',
             (string) ($server['platform'] ?? '未知'),
             (string) ($server['minecraftVersion'] ?? '未知'),
             (string) ($server['sparkVersion'] ?? '未知'),
@@ -254,12 +257,20 @@ final class MarkdownReportBuilder
 
         $mspt = $health['mspt'] ?? [];
         if (($mspt['mean'] ?? null) !== null || ($mspt['max'] ?? null) !== null) {
+            $sampleMax = isset($mspt['sampleMax']) && is_numeric($mspt['sampleMax']) ? (float) $mspt['sampleMax'] : null;
+            $histMax5m = isset($mspt['historicalMax5m']) && is_numeric($mspt['historicalMax5m']) ? (float) $mspt['historicalMax5m'] : null;
+            $peakDisplay = $sampleMax !== null ? $sampleMax : (isset($mspt['max']) ? (float) $mspt['max'] : null);
+            $peakSuffix = '';
+            if ($histMax5m !== null && $histMax5m >= 100.0 && $sampleMax !== null && $sampleMax < 50.0) {
+                $peakSuffix = sprintf('（采样期峰值，采样前 5m 历史峰值 %s ms）', number_format($histMax5m, 2));
+            }
             $lines[] = sprintf(
-                '- **MSPT**：均值 %s ms / 中位数 %s ms / P95 %s ms / 峰值 %s ms',
+                '- **MSPT**：均值 %s ms / 中位数 %s ms / P95 %s ms / 峰值 %s ms%s',
                 isset($mspt['mean']) ? number_format((float) $mspt['mean'], 2) : 'N/A',
                 isset($mspt['median']) ? number_format((float) $mspt['median'], 2) : 'N/A',
                 isset($mspt['p95']) ? number_format((float) $mspt['p95'], 2) : 'N/A',
-                isset($mspt['max']) ? number_format((float) $mspt['max'], 2) : 'N/A'
+                $peakDisplay !== null ? number_format($peakDisplay, 2) : 'N/A',
+                $peakSuffix
             );
         }
 
@@ -301,24 +312,87 @@ final class MarkdownReportBuilder
      */
     private function appendCallStackSection(array &$lines, array $normalized): void
     {
-        $topSelf = $normalized['profiler']['topSelfMethods'] ?? [];
-        if (is_array($topSelf) && $topSelf !== []) {
-            $lines[] = '## 主线程自身耗时热点（全树索引 Top 5）';
+        $profiler = is_array($normalized['profiler'] ?? null) ? $normalized['profiler'] : [];
+        $isClient = ($normalized['server']['platformType'] ?? '') === 'client';
+
+        $sourceBreakdown = is_array($profiler['sourceBreakdown'] ?? null) ? $profiler['sourceBreakdown'] : [];
+        if ($isClient && $sourceBreakdown === []) {
+            $sourceBreakdown = is_array($profiler['renderSummary']['sourceBreakdown'] ?? null)
+                ? $profiler['renderSummary']['sourceBreakdown']
+                : (is_array($profiler['serverSummary']['sourceBreakdown'] ?? null) ? $profiler['serverSummary']['sourceBreakdown'] : []);
+        }
+        if ($sourceBreakdown !== []) {
+            $lines[] = '## 模组 / 插件开销排行（Top 10）';
             $lines[] = '';
-            foreach (array_slice($topSelf, 0, 5) as $idx => $m) {
-                if (!is_array($m)) {
+            $lines[] = '| 排名 | 来源 | 类型 | 含子调用占比 | 自身占比 | 代表方法 |';
+            $lines[] = '|---:|---|---|---:|---:|---|';
+            foreach (array_slice($sourceBreakdown, 0, 10) as $idx => $item) {
+                if (!is_array($item)) {
                     continue;
                 }
+                $srcName = str_replace('|', '/', (string) ($item['name'] ?? $item['source'] ?? 'unknown'));
+                $catLabel = $this->formatSourceCategory((string) ($item['category'] ?? 'unknown'));
+                $inclusive = (float) ($item['inclusivePercent'] ?? $item['totalPercent'] ?? 0.0);
+                $self = (float) ($item['selfPercent'] ?? 0.0);
+                $topMethods = is_array($item['topMethods'] ?? null) ? $item['topMethods'] : [];
+                $methodParts = [];
+                foreach (array_slice($topMethods, 0, 3) as $tm) {
+                    if (!is_array($tm)) {
+                        continue;
+                    }
+                    $mName = str_replace('|', '/', (string) ($tm['name'] ?? 'unknown'));
+                    $methodParts[] = sprintf('`%s` (%.2f%%)', $mName, (float) ($tm['selfPercent'] ?? 0.0));
+                }
                 $lines[] = sprintf(
-                    '%d. `%s` — 自身占比 **%.2f%%**（含子调用 %.2f%%，来源：%s）',
+                    '| %d | `%s` | %s | %.2f%% | %.2f%% | %s |',
                     $idx + 1,
-                    (string) ($m['name'] ?? 'unknown'),
-                    (float) ($m['selfPercent'] ?? 0.0),
-                    (float) ($m['totalPercent'] ?? 0.0),
-                    (string) ($m['source'] ?? 'unknown')
+                    $srcName,
+                    $catLabel,
+                    $inclusive,
+                    $self,
+                    $methodParts !== [] ? implode(', ', $methodParts) : '-'
                 );
             }
             $lines[] = '';
+        }
+
+        if ($isClient) {
+            $renderTop = is_array($profiler['renderSummary']['topSelfMethods'] ?? null)
+                ? $profiler['renderSummary']['topSelfMethods']
+                : [];
+            $serverTop = is_array($profiler['serverSummary']['topSelfMethods'] ?? null)
+                ? $profiler['serverSummary']['topSelfMethods']
+                : [];
+            $fallbackTop = is_array($profiler['topSelfMethods'] ?? null) ? $profiler['topSelfMethods'] : [];
+
+            if ($renderTop !== [] || $serverTop !== [] || $fallbackTop !== []) {
+                $lines[] = '## 渲染线程 / 集成服务端耗时热点';
+                $lines[] = '';
+                if ($renderTop !== []) {
+                    $lines[] = '### Render thread（渲染线程 Top 5）';
+                    $lines[] = '';
+                    $this->appendTopSelfMethodLines($lines, $renderTop);
+                    $lines[] = '';
+                }
+                if ($serverTop !== []) {
+                    $lines[] = '### Server thread（集成服务端 Top 5）';
+                    $lines[] = '';
+                    $this->appendTopSelfMethodLines($lines, $serverTop);
+                    $lines[] = '';
+                }
+                if ($renderTop === [] && $serverTop === [] && $fallbackTop !== []) {
+                    $this->appendTopSelfMethodLines($lines, $fallbackTop);
+                    $lines[] = '';
+                }
+            }
+        } else {
+            $topSelf = is_array($profiler['topSelfMethods'] ?? null) ? $profiler['topSelfMethods'] : [];
+            if ($topSelf !== []) {
+                $lines[] = '## 主线程自身耗时热点（全树索引 Top 5）';
+                $lines[] = '';
+                $this->appendTopSelfMethodLines($lines, $topSelf);
+                $lines[] = '';
+            }
         }
 
         $heapTop = $normalized['heap']['topEntries'] ?? [];
@@ -344,31 +418,200 @@ final class MarkdownReportBuilder
 
     /**
      * @param list<string> $lines
-     * @param array<string, mixed> $ruleAnalysis
+     * @param list<mixed> $methods
      */
-    private function appendAuditSection(array &$lines, array $ruleAnalysis): void
+    private function appendTopSelfMethodLines(array &$lines, array $methods): void
     {
-        $checks = $ruleAnalysis['jvmConfigAudit']['checks'] ?? [];
-        if (!is_array($checks) || $checks === []) {
-            return;
-        }
-
-        $lines[] = '## JVM 与服务端配置审计摘要';
-        $lines[] = '';
-        foreach (array_slice($checks, 0, 8) as $check) {
-            if (!is_array($check)) {
+        foreach (array_slice($methods, 0, 5) as $idx => $m) {
+            if (!is_array($m)) {
                 continue;
             }
             $lines[] = sprintf(
+                '%d. `%s` — 自身占比 **%.2f%%**（含子调用 %.2f%%，来源：%s）',
+                $idx + 1,
+                (string) ($m['name'] ?? 'unknown'),
+                (float) ($m['selfPercent'] ?? 0.0),
+                (float) ($m['totalPercent'] ?? 0.0),
+                (string) ($m['source'] ?? 'unknown')
+            );
+            $attrPath = trim((string) ($m['attributionPath'] ?? ''));
+            if ($attrPath !== '') {
+                $lines[] = '   - 调用归因：`' . $attrPath . '`';
+            }
+        }
+    }
+
+    private function formatSourceCategory(string $category): string
+    {
+        return match ($category) {
+            'mod_or_plugin' => '模组/插件',
+            'vanilla' => '原版',
+            'loader' => '加载器',
+            'jvm' => 'JVM',
+            'library' => '依赖库',
+            default => '未归类',
+        };
+    }
+
+    /**
+     * @param list<string> $lines
+     * @param array<string, mixed> $normalized
+     * @param array<string, mixed> $ruleAnalysis
+     */
+    private function appendAuditSection(array &$lines, array $normalized, array $ruleAnalysis): void
+    {
+        $isClient = ($normalized['server']['platformType'] ?? '') === 'client';
+        $sys = is_array($normalized['systemStatistics'] ?? null) ? $normalized['systemStatistics'] : [];
+        $java = is_array($sys['java'] ?? null) ? $sys['java'] : [];
+        $jvm = is_array($sys['jvm'] ?? null) ? $sys['jvm'] : [];
+        $health = is_array($normalized['health'] ?? null) ? $normalized['health'] : [];
+        $mem = is_array($health['memory'] ?? null) ? $health['memory'] : [];
+        $heap = is_array($mem['heap'] ?? null) ? $mem['heap'] : [];
+        $gc = is_array($health['gc'] ?? null) ? $health['gc'] : [];
+        $audit = is_array($ruleAnalysis['jvmConfigAudit'] ?? null) ? $ruleAnalysis['jvmConfigAudit'] : [];
+        $summary = is_array($audit['summary'] ?? null) ? $audit['summary'] : [];
+        $checks = is_array($audit['checks'] ?? null) ? $audit['checks'] : [];
+
+        $lines[] = $isClient ? '## JVM 与运行配置审计摘要' : '## JVM 与服务端配置审计摘要';
+        $lines[] = '';
+        $lines[] = '### JVM 运行环境与内存概况';
+        $lines[] = '';
+
+        $javaVersion = trim((string) ($java['version'] ?? $summary['javaVersion'] ?? ''));
+        $javaVendor = trim((string) ($java['vendor'] ?? $jvm['vendor'] ?? ''));
+        $vmName = trim((string) ($java['vmName'] ?? $jvm['name'] ?? ''));
+        $gcStrategy = trim((string) ($summary['gcStrategy'] ?? ''));
+        if ($gcStrategy === '' || $gcStrategy === 'default') {
+            $collectorNames = [];
+            foreach (['platform', 'system'] as $scopeKey) {
+                foreach (($gc[$scopeKey]['collectors'] ?? []) as $col) {
+                    if (is_array($col) && !empty($col['name'])) {
+                        $collectorNames[] = (string) $col['name'];
+                    }
+                }
+            }
+            $collectorNames = array_values(array_unique($collectorNames));
+            $gcStrategy = $collectorNames !== [] ? implode(' / ', $collectorNames) : ($gcStrategy !== '' ? $gcStrategy : '未显式指定');
+        }
+
+        $xmsMB = isset($summary['xmsMB']) && is_numeric($summary['xmsMB']) ? (float) $summary['xmsMB'] : null;
+        $xmxMB = isset($summary['xmxMB']) && is_numeric($summary['xmxMB']) ? (float) $summary['xmxMB'] : null;
+        $heapMaxMB = isset($heap['maxMB']) && is_numeric($heap['maxMB']) ? (float) $heap['maxMB'] : null;
+        $heapUsedMB = isset($heap['usedMB']) && is_numeric($heap['usedMB']) ? (float) $heap['usedMB'] : null;
+
+        $lines[] = sprintf(
+            '- **Java 版本 / VM**：%s%s',
+            $javaVersion !== '' ? 'Java ' . $javaVersion . ($javaVendor !== '' ? " ({$javaVendor})" : '') : '未上报',
+            $vmName !== '' ? ' · ' . $vmName : ''
+        );
+        $lines[] = sprintf('- **GC 收集器策略**：%s', $gcStrategy);
+
+        $heapParts = [];
+        if ($xmxMB !== null) {
+            $heapParts[] = ($xmsMB !== null ? sprintf('-Xms %.0f MB / ', $xmsMB) : '') . sprintf('-Xmx %.0f MB', $xmxMB);
+        }
+        if ($heapUsedMB !== null && $heapMaxMB !== null) {
+            $heapParts[] = sprintf('实测已用 %.2f MB / 上限 %.2f MB（%.1f%%）', $heapUsedMB, $heapMaxMB, (float) ($heap['usagePercent'] ?? 0.0));
+        }
+        $lines[] = '- **堆内存配置**：' . ($heapParts !== [] ? implode(' · ', $heapParts) : '未上报');
+
+        $alloc1m = $this->resolveAllocRateMbs($mem, 'last1m', 'allocBpsLast1m', 'allocMBSLast1m');
+        $alloc5m = $this->resolveAllocRateMbs($mem, 'last5m', 'allocBpsLast5m', 'allocMBSLast5m');
+        $alloc15m = $this->resolveAllocRateMbs($mem, 'last15m', 'allocBpsLast15m', 'allocMBSLast15m');
+        if ($alloc1m !== null || $alloc5m !== null || $alloc15m !== null) {
+            $lines[] = sprintf(
+                '- **内存分配速率**：1m %s / 5m %s / 15m %s',
+                $alloc1m !== null ? number_format($alloc1m, 2) . ' MB/s' : 'N/A',
+                $alloc5m !== null ? number_format($alloc5m, 2) . ' MB/s' : 'N/A',
+                $alloc15m !== null ? number_format($alloc15m, 2) . ' MB/s' : 'N/A'
+            );
+        } else {
+            $lines[] = '- **内存分配速率**：未上报';
+        }
+
+        $pools = is_array($mem['pools'] ?? null) ? $mem['pools'] : [];
+        if ($pools !== []) {
+            $poolSummaries = [];
+            foreach ($pools as $pool) {
+                if (!is_array($pool)) {
+                    continue;
+                }
+                $pName = trim((string) ($pool['name'] ?? 'Pool'));
+                $usageRaw = is_array($pool['usage'] ?? null) ? $pool['usage'] : [];
+                $pUsedMB = isset($pool['usedMB']) && is_numeric($pool['usedMB'])
+                    ? (float) $pool['usedMB']
+                    : (isset($usageRaw['used']) && is_numeric($usageRaw['used']) ? round((float) $usageRaw['used'] / 1048576.0, 2) : null);
+                $pMaxMB = isset($pool['maxMB']) && is_numeric($pool['maxMB'])
+                    ? (float) $pool['maxMB']
+                    : (isset($usageRaw['max']) && is_numeric($usageRaw['max']) && (float) $usageRaw['max'] > 0 ? round((float) $usageRaw['max'] / 1048576.0, 2) : null);
+                $pPct = isset($pool['usagePercent']) && is_numeric($pool['usagePercent'])
+                    ? (float) $pool['usagePercent']
+                    : (($pUsedMB !== null && $pMaxMB !== null && $pMaxMB > 0) ? round(($pUsedMB / $pMaxMB) * 100.0, 2) : null);
+                $pCommMB = isset($pool['committedMB']) && is_numeric($pool['committedMB'])
+                    ? (float) $pool['committedMB']
+                    : (isset($usageRaw['committed']) && is_numeric($usageRaw['committed']) ? round((float) $usageRaw['committed'] / 1048576.0, 2) : null);
+
+                if ($pUsedMB !== null && $pMaxMB !== null && $pMaxMB > 0) {
+                    $poolSummaries[] = sprintf('%s %.1f%%（%.1f/%.1f MB）', $pName, $pPct ?? 0.0, $pUsedMB, $pMaxMB);
+                } elseif ($pUsedMB !== null) {
+                    $poolSummaries[] = sprintf(
+                        '%s 已用 %.1f MB%s',
+                        $pName,
+                        $pUsedMB,
+                        $pCommMB !== null ? sprintf(' / 已提交 %.1f MB', $pCommMB) : ''
+                    );
+                } elseif ($pCommMB !== null) {
+                    $poolSummaries[] = sprintf('%s 已提交 %.1f MB', $pName, $pCommMB);
+                } else {
+                    $poolSummaries[] = sprintf('%s（未上报数值）', $pName);
+                }
+            }
+            $lines[] = '- **JVM 内存池**：' . implode('；', $poolSummaries);
+        }
+
+        $lines[] = '';
+        $lines[] = '### 配置与参数检查项';
+        $lines[] = '';
+
+        $hasRisk = false;
+        foreach (array_slice($checks, 0, 10) as $check) {
+            if (!is_array($check)) {
+                continue;
+            }
+            $st = strtolower((string) ($check['status'] ?? 'info'));
+            if ($st === 'warn' || $st === 'critical') {
+                $hasRisk = true;
+            }
+            $lines[] = sprintf(
                 '- **[%s] %s**：当前 `%s`，建议 `%s` — %s',
-                strtoupper((string) ($check['status'] ?? 'INFO')),
+                strtoupper($st),
                 (string) ($check['title'] ?? ''),
                 (string) ($check['actual'] ?? ''),
                 (string) ($check['recommended'] ?? ''),
                 (string) ($check['recommendation'] ?? '')
             );
         }
+        if ($checks === [] || !$hasRisk) {
+            $lines[] = '- 未发现高风险 JVM/配置异常。';
+        }
         $lines[] = '';
+    }
+
+    /**
+     * @param array<string, mixed> $mem
+     */
+    private function resolveAllocRateMbs(array $mem, string $windowKey, string $bpsKey, string $mbsKey): ?float
+    {
+        if (isset($mem[$mbsKey]) && is_numeric($mem[$mbsKey])) {
+            return round((float) $mem[$mbsKey], 2);
+        }
+        if (isset($mem[$bpsKey]) && is_numeric($mem[$bpsKey])) {
+            return round((float) $mem[$bpsKey] / 1048576.0, 2);
+        }
+        if (isset($mem['allocationRate']) && is_array($mem['allocationRate']) && isset($mem['allocationRate'][$windowKey]) && is_numeric($mem['allocationRate'][$windowKey])) {
+            return round((float) $mem['allocationRate'][$windowKey] / 1048576.0, 2);
+        }
+        return null;
     }
 
     /**
