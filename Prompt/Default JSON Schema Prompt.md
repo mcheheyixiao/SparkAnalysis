@@ -21,7 +21,8 @@
     {
       "title": "证据标题",
       "explanation": "这条证据说明了什么",
-      "confidence": "high | medium | low"
+      "confidence": "high | medium | low",
+      "evidence_ids": ["ev-mspt"]
     }
   ],
   "suspected_causes": [
@@ -30,8 +31,9 @@
       "name": "疑似原因名称",
       "category": "插件 | 模组 | 区块 | 实体 | 红石 | 内存 | JVM | 数据库 | 网络 | 未知",
       "reason": "原因说明",
-      "confidence": "high | medium | low",
-      "how_to_verify": "如何验证这个原因"
+      "confidence": "medium | low",
+      "how_to_verify": "如何验证这个原因",
+      "evidence_ids": ["ev-thread-self-1"]
     }
   ],
   "fix_plan": [
@@ -90,6 +92,7 @@
 9. 如果缺少 GC 数据，不能断言一定是 GC 问题。
 10. 如果证据不足，confidence 必须为 low 或 medium，不能为 high。
 11. 低置信度（low confidence）的来源线索（如仅在 source list 中出现、没有主线程方法栈证据和明确占比的插件/模组名）不能放入 suspected_causes，只能放入 key_evidence 或 missing_information。
+12. `key_evidence` 与 `suspected_causes` 每项必须附带非空字符串数组 `evidence_ids`（严格从输入提供的确定性证据 `id` 选择），其中 `suspected_causes` 每项至少包含一条 `kind="stack"` 的栈证据 ID。
 
 ---
 

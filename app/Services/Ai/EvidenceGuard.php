@@ -76,11 +76,17 @@ final class EvidenceGuard
             throw new AppException('AI_ERROR', 'EvidenceGuard 校验失败: suspected_causes 必须为数组');
         }
 
-        if ($stackIds === [] && $causesRaw !== []) {
-            throw new AppException('AI_ERROR', 'EvidenceGuard 校验失败: 报告无 stack 证据时 suspected_causes 必须为空');
+        if ($stackIds === []) {
+            foreach ($causesRaw as $idx => $item) {
+                if (is_array($item)) {
+                    // 即使忽略无栈猜测，若模型显式引用了不存在的 evidence_id 仍需严格报错拦截
+                    self::verifyExplicitEvidenceIds($item, $evidenceMap, "suspected_causes[{$idx}]", false);
+                }
+            }
+            $suspectedCauses = [];
+        } else {
+            $suspectedCauses = self::validateAndNormalizeCauses($causesRaw, $evidenceMap, $stackIds, $validStackIndices, $allMeasuredByUnit);
         }
-
-        $suspectedCauses = self::validateAndNormalizeCauses($causesRaw, $evidenceMap, $stackIds, $validStackIndices, $allMeasuredByUnit);
 
         $ruleSeverity = (string) ($ruleAnalysis['severity'] ?? 'normal');
         if (!in_array($ruleSeverity, self::VALID_SEVERITIES, true)) {
@@ -215,9 +221,15 @@ final class EvidenceGuard
                 throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: key_evidence[{$idx}] 格式无效");
             }
 
-            $evIds = self::extractAndVerifyEvidenceIds($item, $evidenceMap, "key_evidence[{$idx}]");
             $title = trim((string) ($item['title'] ?? ''));
             $explanation = trim((string) ($item['explanation'] ?? ''));
+            $evIds = self::verifyExplicitEvidenceIds($item, $evidenceMap, "key_evidence[{$idx}]", false);
+            if ($evIds === []) {
+                $evIds = self::inferEvidenceIdsFromText("{$title}\n{$explanation}", $evidenceMap);
+            }
+            if ($evIds === []) {
+                continue;
+            }
 
             self::verifyTextClaims("{$title}\n{$explanation}", $evIds, $evidenceMap, $validStackIndices, "key_evidence[{$idx}]", $allMeasuredByUnit);
 
@@ -258,7 +270,12 @@ final class EvidenceGuard
                 throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: suspected_causes[{$idx}] 格式无效");
             }
 
-            $evIds = self::extractAndVerifyEvidenceIds($item, $evidenceMap, "suspected_causes[{$idx}]");
+            $name = trim((string) ($item['name'] ?? ''));
+            $reason = trim((string) ($item['reason'] ?? ''));
+            $verify = trim((string) ($item['how_to_verify'] ?? ''));
+            $fullText = "{$name}\n{$reason}\n{$verify}";
+
+            $evIds = self::verifyExplicitEvidenceIds($item, $evidenceMap, "suspected_causes[{$idx}]", false);
 
             $hasStackRef = false;
             foreach ($evIds as $evId) {
@@ -268,14 +285,18 @@ final class EvidenceGuard
                 }
             }
             if (!$hasStackRef) {
-                throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: suspected_causes[{$idx}] 必须至少引用一条 stack 证据");
+                $inferredStacks = self::inferEvidenceIdsFromText($fullText, $evidenceMap, $stackIds);
+                if ($inferredStacks !== []) {
+                    $evIds = array_values(array_unique(array_merge($evIds, $inferredStacks)));
+                    $hasStackRef = true;
+                }
+            }
+            if (!$hasStackRef) {
+                // 无法匹配任何真实 stack 证据时仅跳过该条无据猜测，不拖垮整份有效 AI 报告
+                continue;
             }
 
-            $name = trim((string) ($item['name'] ?? ''));
-            $reason = trim((string) ($item['reason'] ?? ''));
-            $verify = trim((string) ($item['how_to_verify'] ?? ''));
-
-            self::verifyTextClaims("{$name}\n{$reason}\n{$verify}", $evIds, $evidenceMap, $validStackIndices, "suspected_causes[{$idx}]", $allMeasuredByUnit);
+            self::verifyTextClaims($fullText, $evIds, $evidenceMap, $validStackIndices, "suspected_causes[{$idx}]", $allMeasuredByUnit);
 
             $rawConf = strtolower(trim((string) ($item['confidence'] ?? 'low')));
             $cappedConf = match ($rawConf) {
@@ -284,7 +305,7 @@ final class EvidenceGuard
             };
 
             $result[] = [
-                'rank' => isset($item['rank']) && is_numeric($item['rank']) ? (int) $item['rank'] : ($idx + 1),
+                'rank' => count($result) + 1,
                 'name' => $name,
                 'category' => trim((string) ($item['category'] ?? '未知')) ?: '未知',
                 'reason' => $reason,
@@ -302,11 +323,23 @@ final class EvidenceGuard
      * @param array<string, array<string, mixed>> $evidenceMap
      * @return list<string>
      */
-    private static function extractAndVerifyEvidenceIds(array $item, array $evidenceMap, string $path): array
+    private static function verifyExplicitEvidenceIds(array $item, array $evidenceMap, string $path, bool $requireNonEmpty = true): array
     {
         $rawIds = $item['evidence_ids'] ?? $item['evidenceIds'] ?? null;
-        if (!is_array($rawIds) || $rawIds === []) {
-            throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: {$path} 缺少非空 evidence_ids");
+        if ($rawIds === null) {
+            if ($requireNonEmpty) {
+                throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: {$path} 缺少非空 evidence_ids");
+            }
+            return [];
+        }
+        if (!is_array($rawIds)) {
+            throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: {$path} 包含无效的 evidence_ids");
+        }
+        if ($rawIds === []) {
+            if ($requireNonEmpty) {
+                throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: {$path} 缺少非空 evidence_ids");
+            }
+            return [];
         }
 
         $verified = [];
@@ -322,6 +355,87 @@ final class EvidenceGuard
         }
 
         return array_values(array_unique($verified));
+    }
+
+    /**
+     * 当 AI 漏填 evidence_ids 时按显式 ev-* 编号、方法名、模组来源或指标关键词反查确定性证据池。
+     *
+     * @param array<string, array<string, mixed>> $evidenceMap
+     * @param array<string, true>|null $restrictIds
+     * @return list<string>
+     */
+    private static function inferEvidenceIdsFromText(string $text, array $evidenceMap, ?array $restrictIds = null): array
+    {
+        $matched = [];
+
+        if (preg_match_all('/(?<![A-Za-z0-9_-])(ev-[A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/', $text, $evMatches) > 0) {
+            foreach ($evMatches[1] as $id) {
+                if (isset($evidenceMap[$id]) && ($restrictIds === null || isset($restrictIds[$id]))) {
+                    $matched[$id] = true;
+                }
+            }
+            if ($matched !== []) {
+                return array_keys($matched);
+            }
+        }
+
+        $lowerText = mb_strtolower($text);
+        $stopWords = ['main', 'run', 'tick', 'java', 'server', 'client', 'render', 'thread', 'minecraft', 'neoforge', 'forge', 'fabric', 'paper', 'spigot', 'library', 'unknown', 'self', 'total', 'spark', 'mspt', 'tps', 'high', 'medium', 'low'];
+
+        foreach ($evidenceMap as $id => $ev) {
+            if ($restrictIds !== null && !isset($restrictIds[$id])) {
+                continue;
+            }
+            $title = (string) ($ev['title'] ?? '');
+            $detail = (string) ($ev['detail'] ?? '');
+            $haystack = "{$title}\n{$detail}";
+
+            if (self::isStackEvidence($ev)) {
+                $tokens = [];
+                if (preg_match_all('/([A-Za-z0-9_$\.-]{3,})/u', $haystack, $m) > 0) {
+                    foreach ($m[1] as $tok) {
+                        $subParts = explode('.', $tok);
+                        $short = end($subParts);
+                        if (is_string($short) && strlen($short) >= 3) {
+                            $tokens[] = $short;
+                        }
+                        if (count($subParts) >= 2) {
+                            $cls = $subParts[count($subParts) - 2];
+                            if (strlen($cls) >= 4) {
+                                $tokens[] = $cls;
+                            }
+                        }
+                    }
+                }
+                foreach (array_unique($tokens) as $tok) {
+                    $tokLower = strtolower($tok);
+                    if (in_array($tokLower, $stopWords, true) || is_numeric($tokLower)) {
+                        continue;
+                    }
+                    if (str_contains($lowerText, $tokLower)) {
+                        $matched[$id] = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            $metric = strtolower((string) ($ev['metric'] ?? ''));
+            $category = strtolower((string) ($ev['category'] ?? ''));
+            if (($id === 'ev-mspt' || $metric === 'mspt') && str_contains($lowerText, 'mspt')) {
+                $matched[$id] = true;
+            } elseif (($id === 'ev-tps' || $metric === 'tps') && str_contains($lowerText, 'tps')) {
+                $matched[$id] = true;
+            } elseif ($category === 'gc' && (str_contains($lowerText, 'gc') || str_contains($text, '停顿') || str_contains($text, '回收'))) {
+                $matched[$id] = true;
+            } elseif ($category === 'memory' && (str_contains($lowerText, 'heap') || str_contains($text, '堆') || str_contains($text, '内存'))) {
+                $matched[$id] = true;
+            } elseif ($category === 'world' && (str_contains($text, '实体') || str_contains($text, '区块') || str_contains($lowerText, 'entity') || str_contains($lowerText, 'chunk'))) {
+                $matched[$id] = true;
+            }
+        }
+
+        return array_keys($matched);
     }
 
     /**

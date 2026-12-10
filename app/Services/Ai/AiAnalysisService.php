@@ -127,6 +127,8 @@ final class AiAnalysisService
         $inputTokens = null;
         $outputTokens = null;
         $resolvedModel = $model !== '' ? $model : null;
+        $promptChars = mb_strlen((string) ($builtPrompt['systemPrompt'] ?? '')) + mb_strlen((string) ($builtPrompt['userPrompt'] ?? ''));
+        $startNs = hrtime(true);
 
         try {
             $options = [
@@ -192,6 +194,9 @@ final class AiAnalysisService
             $logCtx = [
                 'model' => $resolvedModel,
                 'reportCode' => $normalized['code'] ?? '',
+                'promptChars' => $promptChars,
+                'timeoutMs' => $timeoutMs,
+                'elapsedMs' => (int) round((hrtime(true) - $startNs) / 1_000_000),
             ];
             if ($e instanceof AppException && is_array($e->detail) && isset($e->detail['excerpt']) && is_string($e->detail['excerpt'])) {
                 $logCtx['offendingText'] = mb_substr(LogService::sanitizeText($e->detail['excerpt']), 0, 200);

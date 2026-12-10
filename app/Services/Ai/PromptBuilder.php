@@ -59,22 +59,35 @@ final class PromptBuilder
         $strictConstraint = $this->buildStrictEvidenceInstructions($hasStack, $platformType);
         $systemPrompt = trim($systemTpl['content'] . "\n\n" . $schemaTpl['content'] . "\n\n" . $strictConstraint);
 
-        $healthData = $normalized['health'] ?? [];
+        $healthData = $this->compactHealthData($normalized['health'] ?? []);
         $threadData = $this->compactThreadData($profiler, $platformType);
         $sourceBreakdown = is_array($profiler['sourceBreakdown'] ?? null)
-            ? array_slice($profiler['sourceBreakdown'], 0, 10)
+            ? $this->compactSourceBreakdown($profiler['sourceBreakdown'], 10)
             : [];
+        $declaredRaw = is_array($profiler['declaredSources'] ?? null) ? $profiler['declaredSources'] : [];
+        $declaredNames = [];
+        foreach (array_slice($declaredRaw, 0, 15) as $ds) {
+            if (is_array($ds) && !empty($ds['name'])) {
+                $declaredNames[] = (string) $ds['name'];
+            } elseif (is_string($ds) && $ds !== '') {
+                $declaredNames[] = $ds;
+            }
+        }
         $sourceData = [
             'platformType' => $platformType,
             'primaryThreadRole' => $profiler['primaryThreadRole'] ?? 'main',
-            'sources' => $profiler['sources'] ?? [],
             'sourceBreakdown' => $sourceBreakdown,
-            'declaredSources' => $profiler['declaredSources'] ?? [],
-            'hotSourceCandidates' => $ruleAnalysis['hotSourceCandidates'] ?? [],
+            'declaredSourcesTotal' => count($declaredRaw),
+            'declaredSourceNames' => $declaredNames,
+            'hotSourceCandidates' => array_slice(
+                is_array($ruleAnalysis['hotSourceCandidates'] ?? null) ? $ruleAnalysis['hotSourceCandidates'] : [],
+                0,
+                8
+            ),
         ];
-        $jvmAudit = $ruleAnalysis['jvmConfigAudit'] ?? [];
-        $serverConfig = $normalized['serverConfigurations'] ?? [];
-        $heapSummary = $normalized['heap'] ?? null;
+        $jvmAudit = $this->compactJvmAudit($ruleAnalysis['jvmConfigAudit'] ?? []);
+        $serverConfig = $this->compactServerConfig($normalized['serverConfigurations'] ?? []);
+        $heapSummary = $this->compactHeapSummary($normalized['heap'] ?? null);
         $debugInfo = $context['debugInfo'] ?? ($normalized['fetchDegraded'] ?? null);
 
         $replacements = [
@@ -99,9 +112,6 @@ final class PromptBuilder
             $evidenceItems,
             $ruleAnalysis,
             $normalized,
-            $jvmAudit,
-            $serverConfig,
-            $heapSummary,
             $debugInfo
         );
 
@@ -183,16 +193,29 @@ final class PromptBuilder
             if (!is_array($ev)) {
                 continue;
             }
-            $items[] = [
+            $title = (string) ($ev['title'] ?? '');
+            $detail = trim((string) ($ev['detail'] ?? ''));
+            if (mb_strlen($detail) > 90) {
+                $detail = mb_substr($detail, 0, 87) . '...';
+            }
+            $row = [
                 'id' => (string) ($ev['id'] ?? ''),
                 'kind' => EvidenceGuard::isStackEvidence($ev) ? 'stack' : (string) ($ev['category'] ?? 'metric'),
-                'category' => (string) ($ev['category'] ?? ''),
-                'title' => (string) ($ev['title'] ?? ''),
-                'metric' => (string) ($ev['metric'] ?? ''),
-                'value' => $ev['value'] ?? null,
-                'unit' => (string) ($ev['unit'] ?? ''),
-                'detail' => (string) ($ev['detail'] ?? ''),
+                'title' => $title,
             ];
+            if ($detail !== '' && $detail !== $title) {
+                $row['detail'] = $detail;
+            }
+            if (($ev['metric'] ?? '') !== '') {
+                $row['metric'] = (string) $ev['metric'];
+            }
+            if (($ev['value'] ?? null) !== null) {
+                $row['value'] = $ev['value'];
+            }
+            if (($ev['unit'] ?? '') !== '') {
+                $row['unit'] = (string) $ev['unit'];
+            }
+            $items[] = $row;
         }
         return $items;
     }
@@ -203,51 +226,61 @@ final class PromptBuilder
      */
     private function compactThreadData(array $profiler, string $platformType = 'unknown'): array
     {
-        $threadsSummary = [];
+        $coreThreads = [];
+        $extraThreads = [];
         foreach (($profiler['threads'] ?? []) as $t) {
             if (!is_array($t)) {
                 continue;
             }
             $type = (string) ($t['type'] ?? 'worker');
-            $roleRank = match ($type) {
-                'render' => $platformType === 'client' ? 3 : 2,
-                'main' => 2,
-                default => 1,
-            };
-            $threadsSummary[] = [
-                '_rank' => $roleRank,
+            $isCore = $type === 'main' || $type === 'render';
+            if (!$isCore && (!empty($t['idleOnly']) || !empty($t['isProfilerThread']))) {
+                continue;
+            }
+
+            $item = [
                 'name' => $t['name'] ?? '',
                 'type' => $type,
-                'totalValue' => $t['totalValue'] ?? null,
-                'percent' => $t['percent'] ?? null,
-                'treeIncomplete' => $t['treeIncomplete'] ?? false,
-                'topSelfMethods' => $this->compactMethods($t['topSelfMethods'] ?? [], 10),
-                'topInclusiveMethods' => $this->compactMethods($t['topInclusiveMethods'] ?? [], 8),
-                'sourceBreakdown' => array_slice(is_array($t['sourceBreakdown'] ?? null) ? $t['sourceBreakdown'] : [], 0, 10),
             ];
+            if (isset($t['activePercent']) && $t['activePercent'] !== null) {
+                $item['activePercent'] = $t['activePercent'];
+            } elseif (isset($t['percent']) && $t['percent'] !== null) {
+                $item['percent'] = $t['percent'];
+            }
+            if (!empty($t['treeIncomplete'])) {
+                $item['treeIncomplete'] = true;
+            }
+            $item['topSelfMethods'] = $this->compactMethods($t['topSelfMethods'] ?? [], $isCore ? 6 : 3);
+
+            if ($isCore) {
+                $rank = ($platformType === 'client' && $type === 'render') || ($platformType !== 'client' && $type === 'main') ? 0 : 1;
+                $item['_rank'] = $rank;
+                $coreThreads[] = $item;
+            } else {
+                $item['_score'] = (float) ($t['activePercent'] ?? $t['totalValue'] ?? 0.0);
+                $extraThreads[] = $item;
+            }
         }
 
-        // 优先保留 render/main 核心线程，避免线程列表过长时截断关键线程
-        usort($threadsSummary, static function (array $a, array $b): int {
-            return [$b['_rank'], (float) ($b['totalValue'] ?? 0.0)] <=> [$a['_rank'], (float) ($a['totalValue'] ?? 0.0)];
-        });
-        $threadsSummary = array_map(static function (array $item): array {
-            unset($item['_rank']);
-            return $item;
-        }, array_slice($threadsSummary, 0, 6));
+        usort($coreThreads, static fn (array $a, array $b): int => $a['_rank'] <=> $b['_rank']);
+        usort($extraThreads, static fn (array $a, array $b): int => $b['_score'] <=> $a['_score']);
 
+        $threadsSummary = array_map(static function (array $item): array {
+            unset($item['_rank'], $item['_score']);
+            return $item;
+        }, array_merge($coreThreads, array_slice($extraThreads, 0, 1)));
+
+        $hasDualRole = $platformType === 'client' || isset($profiler['renderSummary']) || isset($profiler['serverSummary']);
         $result = [
             'platformType' => $platformType,
             'primaryThreadRole' => $profiler['primaryThreadRole'] ?? 'main',
             'mode' => $profiler['mode'] ?? 'execution',
             'engine' => $profiler['engine'] ?? 'unknown',
-            'aggregation' => $profiler['aggregation'] ?? [],
-            'interval' => $profiler['interval'] ?? [],
-            'topSelfMethods' => $this->compactMethods($profiler['topSelfMethods'] ?? [], 12),
+            'topSelfMethods' => $hasDualRole ? [] : $this->compactMethods($profiler['topSelfMethods'] ?? [], 6),
             'threads' => $threadsSummary,
         ];
 
-        if ($platformType === 'client' || isset($profiler['renderSummary']) || isset($profiler['serverSummary'])) {
+        if ($hasDualRole) {
             $result['renderSummary'] = $this->compactRoleSummary($profiler['renderSummary'] ?? null);
             $result['serverSummary'] = $this->compactRoleSummary($profiler['serverSummary'] ?? null);
         }
@@ -259,7 +292,7 @@ final class PromptBuilder
      * @param mixed $methods
      * @return list<array<string, mixed>>
      */
-    private function compactMethods(mixed $methods, int $limit): array
+    private function compactMethods(mixed $methods, int $limit, bool $includeAttrPath = true): array
     {
         if (!is_array($methods)) {
             return [];
@@ -272,14 +305,20 @@ final class PromptBuilder
             $item = [
                 'name' => $m['name'] ?? 'unknown',
                 'source' => $m['source'] ?? 'unknown',
-                'sourceKind' => $m['sourceKind'] ?? 'package',
                 'totalPercent' => $m['totalPercent'] ?? ($m['percent'] ?? 0.0),
                 'selfPercent' => $m['selfPercent'] ?? 0.0,
-                'msPerTick' => $m['msPerTick'] ?? null,
-                'selfMsPerTick' => $m['selfMsPerTick'] ?? null,
             ];
-            if (isset($m['attributionPath']) && is_string($m['attributionPath']) && $m['attributionPath'] !== '') {
-                $item['attributionPath'] = $m['attributionPath'];
+            $srcKind = (string) ($m['sourceKind'] ?? '');
+            if ($srcKind !== '' && $srcKind !== 'package') {
+                $item['sourceKind'] = $srcKind;
+            }
+            if (isset($m['msPerTick']) && $m['msPerTick'] !== null) {
+                $item['msPerTick'] = $m['msPerTick'];
+            }
+            if ($includeAttrPath && isset($m['attributionPath']) && is_string($m['attributionPath']) && $m['attributionPath'] !== '') {
+                $item['attributionPath'] = mb_strlen($m['attributionPath']) > 120
+                    ? mb_substr($m['attributionPath'], 0, 117) . '...'
+                    : $m['attributionPath'];
             }
             $out[] = $item;
         }
@@ -294,12 +333,149 @@ final class PromptBuilder
         if (!is_array($summary)) {
             return null;
         }
+        $topMethod = is_array($summary['topSelfMethods'][0] ?? null) ? $summary['topSelfMethods'][0] : null;
+        $topSb = is_array($summary['sourceBreakdown'][0] ?? null) ? $summary['sourceBreakdown'][0] : null;
         return [
             'name' => $summary['name'] ?? '',
-            'totalValue' => $summary['totalValue'] ?? null,
-            'topSelfMethods' => $this->compactMethods($summary['topSelfMethods'] ?? [], 8),
-            'sourceBreakdown' => array_slice(is_array($summary['sourceBreakdown'] ?? null) ? $summary['sourceBreakdown'] : [], 0, 10),
+            'activePercent' => $summary['activePercent'] ?? null,
+            'topMethod' => $topMethod ? ($topMethod['name'] ?? '') . ' (' . ($topMethod['selfPercent'] ?? 0) . '%)' : null,
+            'topSource' => $topSb ? ($topSb['source'] ?? '') . ' (self ' . ($topSb['selfPercent'] ?? 0) . '%, total ' . ($topSb['inclusivePercent'] ?? 0) . '%)' : null,
         ];
+    }
+
+    /**
+     * @param mixed $list
+     * @return list<array<string, mixed>>
+     */
+    private function compactSourceBreakdown(mixed $list, int $limit, bool $includeTopMethods = true): array
+    {
+        if (!is_array($list)) {
+            return [];
+        }
+        $out = [];
+        foreach (array_slice($list, 0, $limit) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $item = [
+                'source' => $row['source'] ?? ($row['name'] ?? 'unknown'),
+                'category' => $row['category'] ?? 'unknown',
+                'inclusivePercent' => $row['inclusivePercent'] ?? ($row['totalPercent'] ?? 0.0),
+                'selfPercent' => $row['selfPercent'] ?? 0.0,
+            ];
+            if ($includeTopMethods && !empty($row['topMethods']) && is_array($row['topMethods'])) {
+                $item['topMethods'] = array_slice($row['topMethods'], 0, 2);
+            }
+            $out[] = $item;
+        }
+        return $out;
+    }
+
+    /**
+     * @param mixed $health
+     * @return array<string, mixed>
+     */
+    private function compactHealthData(mixed $health): array
+    {
+        if (!is_array($health)) {
+            return [];
+        }
+        $out = [];
+        foreach (['tps', 'mspt', 'cpu', 'gc', 'ping'] as $key) {
+            if (!isset($health[$key]) || $health[$key] === null) {
+                continue;
+            }
+            if ($key === 'mspt' && is_array($health['mspt'])) {
+                $mspt = $health['mspt'];
+                unset($mspt['last1m'], $mspt['last5m']);
+                $out['mspt'] = $mspt;
+                continue;
+            }
+            $out[$key] = $health[$key];
+        }
+        if (isset($health['memory']) && is_array($health['memory'])) {
+            $mem = $health['memory'];
+            if (isset($mem['pools']) && is_array($mem['pools'])) {
+                $slimPools = [];
+                foreach (array_slice($mem['pools'], 0, 6) as $pool) {
+                    if (!is_array($pool)) {
+                        continue;
+                    }
+                    $slimPools[] = [
+                        'name' => $pool['name'] ?? '',
+                        'usedMB' => $pool['usedMB'] ?? null,
+                        'maxMB' => $pool['maxMB'] ?? null,
+                        'usagePercent' => $pool['usagePercent'] ?? null,
+                    ];
+                }
+                $mem['pools'] = $slimPools;
+            }
+            $out['memory'] = $mem;
+        }
+        return $out;
+    }
+
+    /**
+     * @param mixed $audit
+     * @return array<string, mixed>
+     */
+    private function compactJvmAudit(mixed $audit): array
+    {
+        if (!is_array($audit)) {
+            return [];
+        }
+        $checks = [];
+        foreach (($audit['checks'] ?? []) as $chk) {
+            if (!is_array($chk)) {
+                continue;
+            }
+            if (($chk['status'] ?? 'ok') !== 'ok') {
+                $checks[] = $chk;
+            }
+        }
+        return [
+            'jvmSummary' => $audit['jvmSummary'] ?? [],
+            'checks' => array_slice($checks, 0, 10),
+        ];
+    }
+
+    /**
+     * @param mixed $serverConfig
+     * @return array<string, mixed>
+     */
+    private function compactServerConfig(mixed $serverConfig): array
+    {
+        if (!is_array($serverConfig) || $serverConfig === []) {
+            return [];
+        }
+        $out = [];
+        foreach ($serverConfig as $file => $cfg) {
+            if (!is_array($cfg) || $cfg === []) {
+                continue;
+            }
+            $out[(string) $file] = count($cfg) > 25 ? array_slice($cfg, 0, 25, true) : $cfg;
+            if (strlen(JsonHelper::encode($out)) > 3000) {
+                array_pop($out);
+                $out['_truncated'] = true;
+                break;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function compactHeapSummary(mixed $heap): ?array
+    {
+        if (!is_array($heap) || $heap === []) {
+            return null;
+        }
+        $copy = $heap;
+        if (isset($copy['topEntries']) && is_array($copy['topEntries'])) {
+            $copy['topEntries'] = array_slice($copy['topEntries'], 0, 10);
+        }
+        return $copy;
     }
 
     /**
@@ -339,6 +515,7 @@ final class PromptBuilder
         if ($platformType === 'client') {
             $lines[] = '- 【客户端双线程视角】当前为 Minecraft 客户端（client）报告，必须区分 Render thread（渲染线程，影响 FPS/画面流畅度，不按服务端 tick 数折算 ms/tick）与 Server thread（本地集成服务端，对应 TPS/MSPT）；禁止输出“多人服务器玩家普遍卡顿”等服务端误导表述，面向用户应采用游戏客户端/单人存档/光影与模组渲染语境。';
         }
+        $lines[] = '- 关键 JSON 骨架示范：{"key_evidence":[{"title":"...","explanation":"...","confidence":"high|medium|low","evidence_ids":["ev-..."]}],"suspected_causes":[{"rank":1,"name":"...","category":"...","reason":"...","confidence":"medium|low","how_to_verify":"...","evidence_ids":["ev-thread-..."]}]}';
 
         return implode("\n", $lines);
     }
@@ -347,18 +524,12 @@ final class PromptBuilder
      * @param list<array<string, mixed>> $evidenceItems
      * @param array<string, mixed> $ruleAnalysis
      * @param array<string, mixed> $normalized
-     * @param mixed $jvmAudit
-     * @param mixed $serverConfig
-     * @param mixed $heapSummary
      * @param mixed $debugInfo
      */
     private function buildAppendedFactsSection(
         array $evidenceItems,
         array $ruleAnalysis,
         array $normalized,
-        mixed $jvmAudit,
-        mixed $serverConfig,
-        mixed $heapSummary,
         mixed $debugInfo
     ): string {
         $diagnosis = is_array($ruleAnalysis['diagnosis'] ?? null) ? $ruleAnalysis['diagnosis'] : [];
@@ -376,17 +547,19 @@ final class PromptBuilder
             'recommendedCommands' => $ruleAnalysis['recommendedCommands'] ?? [],
         ];
 
-        return implode("\n", [
+        $parts = [
             '---',
             '## 补充上下文与确定性事实（DiagnosticReport）',
             '### 规则层确定性结论',
             JsonHelper::encode($deterministicFacts),
             '### 可引用确定性证据列表（evidence_ids 必须仅从此列表 id 字段选择）',
             JsonHelper::encode($evidenceItems),
-            '### JVM 审计与服务端配置摘要',
-            JsonHelper::encode(['jvmAudit' => $jvmAudit, 'serverConfig' => $serverConfig]),
-            '### Heap 摘要与采集调试信息',
-            JsonHelper::encode(['heapSummary' => $heapSummary, 'debugInfo' => $debugInfo]),
-        ]);
+        ];
+        if ($debugInfo !== null && $debugInfo !== [] && !(is_object($debugInfo) && count((array) $debugInfo) === 0)) {
+            $parts[] = '### 采集调试信息';
+            $parts[] = JsonHelper::encode($debugInfo);
+        }
+
+        return implode("\n", $parts);
     }
 }
