@@ -19,6 +19,13 @@ final class EvidenceGuard
         '%' => [0.0, 50.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0],
     ];
 
+    /** @var array<'ms'|'%'|'tps', list<float>> */
+    private const CORE_CONSTANTS = [
+        'ms' => [50.0],
+        'tps' => [20.0],
+        '%' => [0.0, 100.0],
+    ];
+
     /**
      * @param array<string, mixed> $aiOutput
      * @param array<string, mixed> $normalized
@@ -336,10 +343,11 @@ final class EvidenceGuard
         }
 
         // 1. 校验文本中直接提到的 ev-* 编号
+        $excerpt = ['excerpt' => mb_substr(trim($text), 0, 200)];
         if (preg_match_all('/(?<![A-Za-z0-9_-])(ev-[A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/', $text, $evMatches) > 0) {
             foreach ($evMatches[1] as $mentionedId) {
                 if (!isset($evidenceMap[$mentionedId])) {
-                    throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: {$path} 文本引用了不存在的证据 '{$mentionedId}'");
+                    throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: {$path} 文本引用了不存在的证据 '{$mentionedId}'", null, $excerpt);
                 }
             }
         }
@@ -355,7 +363,7 @@ final class EvidenceGuard
                 foreach ($stackMatches[1] as $numStr) {
                     $num = (int) $numStr;
                     if (!isset($validStackIndices[$num])) {
-                        throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: {$path} 引用了不存在的栈编号 #{$num}");
+                        throw new AppException('AI_ERROR', "EvidenceGuard 校验失败: {$path} 引用了不存在的栈编号 #{$num}", null, $excerpt);
                     }
                 }
             }
@@ -368,19 +376,14 @@ final class EvidenceGuard
         }
         $claimedValues = self::extractClaimedMetrics($text);
 
+        $unitHasRealMatch = [];
+        $unmatched = [];
         foreach ($claimedValues as $claim) {
             $unit = $claim['unit'];
             $claimed = $claim['value'];
             $localCandidates = $measuredByUnit[$unit] ?? [];
             $globalCandidates = $allMeasuredByUnit[$unit] ?? [];
             $candidates = array_values(array_unique(array_merge($localCandidates, $globalCandidates)));
-
-            if ($candidates === []) {
-                throw new AppException(
-                    'AI_ERROR',
-                    "EvidenceGuard 校验失败: {$path} 声称了 {$claimed}{$unit}，但所引用证据不含对应单位的实测值"
-                );
-            }
 
             $matched = false;
             foreach ($candidates as $actual) {
@@ -393,12 +396,33 @@ final class EvidenceGuard
                 }
             }
 
-            if (!$matched) {
+            if ($matched) {
+                $unitHasRealMatch[$unit] = true;
+            } else {
+                $unmatched[] = ['claim' => $claim, 'hasCandidates' => $candidates !== []];
+            }
+        }
+
+        foreach ($unmatched as $item) {
+            $unit = $item['claim']['unit'];
+            $claimed = $item['claim']['value'];
+            if (!empty($unitHasRealMatch[$unit]) && self::isCoreConstant($unit, $claimed)) {
+                continue;
+            }
+            if (!$item['hasCandidates']) {
                 throw new AppException(
                     'AI_ERROR',
-                    "EvidenceGuard 校验失败: {$path} 声称的数值 {$claimed}{$unit} 与实测证据偏差超过 15%"
+                    "EvidenceGuard 校验失败: {$path} 声称了 {$claimed}{$unit}，但所引用证据不含对应单位的实测值",
+                    null,
+                    $excerpt
                 );
             }
+            throw new AppException(
+                'AI_ERROR',
+                "EvidenceGuard 校验失败: {$path} 声称的数值 {$claimed}{$unit} 与实测证据偏差超过 15%",
+                null,
+                $excerpt
+            );
         }
     }
 
@@ -469,13 +493,7 @@ final class EvidenceGuard
                     continue;
                 }
                 $val = (float) $m[1][0];
-                $offset = (int) $m[0][1];
-                $rawBefore = substr($scrubbed, max(0, $offset - 48), min(48, $offset));
-                // 修剪从字节中间切开时首部可能残留的 UTF-8 续字节
-                $before = preg_replace('/^[\x80-\xBF]+/', '', $rawBefore) ?? '';
-                $afterStart = $offset + strlen($m[0][0]);
-                $after = mb_strcut(substr($scrubbed, $afterStart, 48), 0, 48, 'UTF-8');
-
+                [$before, $after] = self::sliceContext($scrubbed, (int) $m[0][1], strlen($m[0][0]));
                 if (self::isReferenceBenchmark($unit, $val, $before, $after)) {
                     continue;
                 }
@@ -483,10 +501,15 @@ final class EvidenceGuard
             }
         }
 
-        if (preg_match_all('/(?<![A-Za-z])(tps|mspt)(?![A-Za-z])\s*(?:[:：=为约达]|是)\s*(\d+(?:\.\d+)?)/iu', $scrubbed, $matches, PREG_SET_ORDER) > 0) {
+        if (preg_match_all('/(?<![A-Za-z])(tps|mspt)(?![A-Za-z])\s*(?:[:：=为约达]|是)\s*(\d+(?:\.\d+)?)/iu', $scrubbed, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) > 0) {
             foreach ($matches as $m) {
-                $unit = strtolower($m[1]) === 'tps' ? 'tps' : 'ms';
-                $items[] = ['unit' => $unit, 'value' => (float) $m[2]];
+                $unit = strtolower($m[1][0]) === 'tps' ? 'tps' : 'ms';
+                $val = (float) $m[2][0];
+                [$before, $after] = self::sliceContext($scrubbed, (int) $m[0][1], strlen($m[0][0]));
+                if (self::isReferenceBenchmark($unit, $val, $before, $after)) {
+                    continue;
+                }
+                $items[] = ['unit' => $unit, 'value' => $val];
             }
         }
 
@@ -494,7 +517,32 @@ final class EvidenceGuard
     }
 
     /**
-     * 仅在比较或阈值语境下放行 Minecraft 常见基准常数，防止 AI 编造虚构实测数值绕过核验。
+     * @return array{0: string, 1: string}
+     */
+    private static function sliceContext(string $text, int $offset, int $matchLen): array
+    {
+        $rawBefore = substr($text, max(0, $offset - 96), min(96, $offset));
+        // 修剪从字节中间切开时首部可能残留的 UTF-8 续字节
+        $before = preg_replace('/^[\x80-\xBF]+/', '', $rawBefore) ?? '';
+        $after = mb_strcut(substr($text, $offset + $matchLen, 96), 0, 96, 'UTF-8');
+        return [$before, $after];
+    }
+
+    /**
+     * @param 'ms'|'%'|'tps' $unit
+     */
+    private static function isCoreConstant(string $unit, float $value): bool
+    {
+        foreach (self::CORE_CONSTANTS[$unit] ?? [] as $bench) {
+            if (abs($value - $bench) < 1e-6) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 仅在同句比较或阈值语境下放行 Minecraft 常见基准常数，防止 AI 编造虚构实测数值绕过核验。
      *
      * @param 'ms'|'%'|'tps' $unit
      */
@@ -511,11 +559,19 @@ final class EvidenceGuard
             return false;
         }
 
-        if (preg_match('/(?:超过|超出|高于|大于|突破|远超|低于|小于|不足|不到|控制在|保持在|维持在|接近|逼近|达到|不得超过|不超过|不低于|至少|最多|>=|<=|>|<)[^\p{P}\n]{0,6}\s*$/u', $before) === 1) {
+        $beforeParts = preg_split('/[。！？!?\n]/u', $before);
+        $sameSentenceBefore = is_array($beforeParts) ? (string) end($beforeParts) : $before;
+        $sameSentenceBefore = mb_substr($sameSentenceBefore, -28);
+
+        $afterParts = preg_split('/[。！？!?\n]/u', $after, 2);
+        $sameSentenceAfter = is_array($afterParts) ? (string) ($afterParts[0] ?? '') : $after;
+        $sameSentenceAfter = mb_substr($sameSentenceAfter, 0, 24);
+
+        if (preg_match('/(?:超过|超出|高于|大于|突破|远超|低于|小于|不足|不到|控制|保持|维持|接近|逼近|达到|不得|不应|不超|不低|至少|最多|>=|<=|>|<|满分|红线|预算|标准|基准|阈值|警戒|卡顿|上限|下限|理论|理想|正常|健康|允许|安全|目标|参考|建议|期望|要求|极限|瓶颈|临界|对应|等于|每\s*tick|单\s*tick|每刻|单刻|每帧)/iu', $sameSentenceBefore) === 1) {
             return true;
         }
 
-        if (preg_match('/^\s*(?:的)?\s*(?:以内|以下|以上|预算|红线|阈值|标准|限制|基准|警戒|卡顿|tick|刻)/iu', $after) === 1) {
+        if (preg_match('/(?:以内|以下|以上|预算|红线|阈值|标准|限制|基准|警戒|卡顿|上限|下限|满分|理想|正常|健康|允许|理论|安全|目标|参考|临界|门槛|线|tick|刻|帧)/iu', $sameSentenceAfter) === 1) {
             return true;
         }
 

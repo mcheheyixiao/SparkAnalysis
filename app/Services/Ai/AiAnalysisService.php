@@ -189,10 +189,14 @@ final class AiAnalysisService
                 'outputTokens' => $outputTokens,
             ];
         } catch (Throwable $e) {
-            $this->logs->write('warn', 'ai', 'AI 诊断执行或校验异常，已降级为纯规则报告: ' . $e->getMessage(), [
+            $logCtx = [
                 'model' => $resolvedModel,
                 'reportCode' => $normalized['code'] ?? '',
-            ]);
+            ];
+            if ($e instanceof AppException && is_array($e->detail) && isset($e->detail['excerpt']) && is_string($e->detail['excerpt'])) {
+                $logCtx['offendingText'] = mb_substr(LogService::sanitizeText($e->detail['excerpt']), 0, 200);
+            }
+            $this->logs->write('warn', 'ai', 'AI 诊断执行或校验异常，已降级为纯规则报告: ' . $e->getMessage(), $logCtx);
             return $this->fallbackResult(
                 $normalized,
                 $ruleAnalysis,
