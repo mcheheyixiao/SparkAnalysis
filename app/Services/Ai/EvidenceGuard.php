@@ -12,6 +12,13 @@ final class EvidenceGuard
     private const VALID_CONFIDENCES = ['high', 'medium', 'low'];
     private const NUMERIC_TOLERANCE = 0.15;
 
+    /** @var array<'ms'|'%'|'tps', list<float>> */
+    private const BENCHMARK_VALUES = [
+        'ms' => [50.0, 100.0, 150.0, 200.0, 250.0, 500.0, 1000.0],
+        'tps' => [20.0, 19.5, 19.0, 18.0, 15.0],
+        '%' => [0.0, 50.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0],
+    ];
+
     /**
      * @param array<string, mixed> $aiOutput
      * @param array<string, mixed> $normalized
@@ -49,12 +56,13 @@ final class EvidenceGuard
         }
 
         self::collectProfilerIndices($normalized, $validStackIndices);
+        $allMeasuredByUnit = self::collectMeasuredValues(array_keys($evidenceMap), $evidenceMap);
 
         $keyEvidenceRaw = $aiOutput['key_evidence'] ?? [];
         if (!is_array($keyEvidenceRaw)) {
             throw new AppException('AI_ERROR', 'EvidenceGuard 校验失败: key_evidence 必须为数组');
         }
-        $keyEvidence = self::validateAndNormalizeEvidenceItems($keyEvidenceRaw, $evidenceMap, $validStackIndices);
+        $keyEvidence = self::validateAndNormalizeEvidenceItems($keyEvidenceRaw, $evidenceMap, $validStackIndices, $allMeasuredByUnit);
 
         $causesRaw = $aiOutput['suspected_causes'] ?? [];
         if (!is_array($causesRaw)) {
@@ -65,7 +73,7 @@ final class EvidenceGuard
             throw new AppException('AI_ERROR', 'EvidenceGuard 校验失败: 报告无 stack 证据时 suspected_causes 必须为空');
         }
 
-        $suspectedCauses = self::validateAndNormalizeCauses($causesRaw, $evidenceMap, $stackIds, $validStackIndices);
+        $suspectedCauses = self::validateAndNormalizeCauses($causesRaw, $evidenceMap, $stackIds, $validStackIndices, $allMeasuredByUnit);
 
         $ruleSeverity = (string) ($ruleAnalysis['severity'] ?? 'normal');
         if (!in_array($ruleSeverity, self::VALID_SEVERITIES, true)) {
@@ -185,10 +193,15 @@ final class EvidenceGuard
      * @param array<mixed> $items
      * @param array<string, array<string, mixed>> $evidenceMap
      * @param array<int, true> $validStackIndices
+     * @param array<string, list<float>> $allMeasuredByUnit
      * @return list<array<string, mixed>>
      */
-    private static function validateAndNormalizeEvidenceItems(array $items, array $evidenceMap, array $validStackIndices): array
-    {
+    private static function validateAndNormalizeEvidenceItems(
+        array $items,
+        array $evidenceMap,
+        array $validStackIndices,
+        array $allMeasuredByUnit = []
+    ): array {
         $result = [];
         foreach ($items as $idx => $item) {
             if (!is_array($item)) {
@@ -199,7 +212,7 @@ final class EvidenceGuard
             $title = trim((string) ($item['title'] ?? ''));
             $explanation = trim((string) ($item['explanation'] ?? ''));
 
-            self::verifyTextClaims("{$title}\n{$explanation}", $evIds, $evidenceMap, $validStackIndices, "key_evidence[{$idx}]");
+            self::verifyTextClaims("{$title}\n{$explanation}", $evIds, $evidenceMap, $validStackIndices, "key_evidence[{$idx}]", $allMeasuredByUnit);
 
             $conf = strtolower(trim((string) ($item['confidence'] ?? 'low')));
             if (!in_array($conf, self::VALID_CONFIDENCES, true)) {
@@ -222,13 +235,15 @@ final class EvidenceGuard
      * @param array<string, array<string, mixed>> $evidenceMap
      * @param array<string, true> $stackIds
      * @param array<int, true> $validStackIndices
+     * @param array<string, list<float>> $allMeasuredByUnit
      * @return list<array<string, mixed>>
      */
     private static function validateAndNormalizeCauses(
         array $items,
         array $evidenceMap,
         array $stackIds,
-        array $validStackIndices
+        array $validStackIndices,
+        array $allMeasuredByUnit = []
     ): array {
         $result = [];
         foreach ($items as $idx => $item) {
@@ -253,7 +268,7 @@ final class EvidenceGuard
             $reason = trim((string) ($item['reason'] ?? ''));
             $verify = trim((string) ($item['how_to_verify'] ?? ''));
 
-            self::verifyTextClaims("{$name}\n{$reason}\n{$verify}", $evIds, $evidenceMap, $validStackIndices, "suspected_causes[{$idx}]");
+            self::verifyTextClaims("{$name}\n{$reason}\n{$verify}", $evIds, $evidenceMap, $validStackIndices, "suspected_causes[{$idx}]", $allMeasuredByUnit);
 
             $rawConf = strtolower(trim((string) ($item['confidence'] ?? 'low')));
             $cappedConf = match ($rawConf) {
@@ -306,13 +321,15 @@ final class EvidenceGuard
      * @param list<string> $evIds
      * @param array<string, array<string, mixed>> $evidenceMap
      * @param array<int, true> $validStackIndices
+     * @param array<string, list<float>> $allMeasuredByUnit
      */
     private static function verifyTextClaims(
         string $text,
         array $evIds,
         array $evidenceMap,
         array $validStackIndices,
-        string $path
+        string $path,
+        array $allMeasuredByUnit = []
     ): void {
         if (trim($text) === '') {
             return;
@@ -344,14 +361,19 @@ final class EvidenceGuard
             }
         }
 
-        // 3. 校验显式数值（ms / % / TPS）与所引用 evidence 的实测值误差 < 0.15
+        // 3. 校验显式数值（ms / % / TPS）与所引用 evidence（或同报告已核验池）的实测值误差 < 0.15
         $measuredByUnit = self::collectMeasuredValues($evIds, $evidenceMap);
+        if ($allMeasuredByUnit === []) {
+            $allMeasuredByUnit = self::collectMeasuredValues(array_keys($evidenceMap), $evidenceMap);
+        }
         $claimedValues = self::extractClaimedMetrics($text);
 
         foreach ($claimedValues as $claim) {
             $unit = $claim['unit'];
             $claimed = $claim['value'];
-            $candidates = $measuredByUnit[$unit] ?? [];
+            $localCandidates = $measuredByUnit[$unit] ?? [];
+            $globalCandidates = $allMeasuredByUnit[$unit] ?? [];
+            $candidates = array_values(array_unique(array_merge($localCandidates, $globalCandidates)));
 
             if ($candidates === []) {
                 throw new AppException(
@@ -402,7 +424,7 @@ final class EvidenceGuard
 
             $title = (string) ($ev['title'] ?? '');
             $detail = (string) ($ev['detail'] ?? '');
-            $cleanedDetail = preg_replace('/（[^）]*(?:满分|红线)[^）]*）|\([^)]*(?:满分|红线)[^)]*\)/u', '', $detail) ?? $detail;
+            $cleanedDetail = preg_replace('/（[^）]*(?:满分|红线|预算|基准|阈值)[^）]*）|\([^)]*(?:满分|红线|预算|基准|阈值)[^)]*\)/u', '', $detail) ?? $detail;
 
             foreach (self::extractMetricsRaw("{$title}\n{$cleanedDetail}") as $item) {
                 $byUnit[$item['unit']][] = $item['value'];
@@ -430,13 +452,74 @@ final class EvidenceGuard
      */
     private static function extractClaimedMetrics(string $text): array
     {
+        // 先剥离行内命令参数，避免 /spark profiler --only-ticks-over 50 等参数干扰
+        $scrubbed = preg_replace('/`[^`]*`/', ' ', $text) ?? $text;
+        // 剥离显式基准标签前后缀，如 "50ms 预算" / "红线为 50ms" / "单 tick 50ms"
         $scrubbed = preg_replace(
-            '/(?:满分|红线|标准|阈值|正常值?|目标|上限)\s*(?:为|是|[:：=])?\s*\d+(?:\.\d+)?\s*(?:ms|tps|%)|\d+(?:\.\d+)?\s*(?:ms|tps|%)\s*(?:的)?(?:红线|满分|标准|阈值|上限)/iu',
-            '',
-            $text
-        ) ?? $text;
+            '/(?:满分|红线|预算|标准|基准|阈值|警戒线?|卡顿线?|正常值?|健康值?|目标|上限|下限|理论值?|每\s*tick|单\s*tick|每刻)\s*(?:为|是|约|在|[:：=])?\s*\d+(?:\.\d+)?\s*(?:ms|tps|%)|\d+(?:\.\d+)?\s*(?:ms|tps|%)\s*(?:的)?(?:红线|满分|预算|标准|基准|阈值|警戒线?|卡顿线?|上限|下限|以内|以下|以上|单\s*tick|每\s*tick|tick\s*(?:预算|上限|红线|阈值|限制))/iu',
+            ' ',
+            $scrubbed
+        ) ?? $scrubbed;
 
-        return self::extractMetricsRaw($scrubbed);
+        $items = [];
+        if (preg_match_all('/(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(%|(?:ms|tps)(?![A-Za-z]))/iu', $scrubbed, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) > 0) {
+            foreach ($matches as $m) {
+                $unit = self::normalizeUnit($m[2][0]);
+                if ($unit === null) {
+                    continue;
+                }
+                $val = (float) $m[1][0];
+                $offset = (int) $m[0][1];
+                $rawBefore = substr($scrubbed, max(0, $offset - 48), min(48, $offset));
+                // 修剪从字节中间切开时首部可能残留的 UTF-8 续字节
+                $before = preg_replace('/^[\x80-\xBF]+/', '', $rawBefore) ?? '';
+                $afterStart = $offset + strlen($m[0][0]);
+                $after = mb_strcut(substr($scrubbed, $afterStart, 48), 0, 48, 'UTF-8');
+
+                if (self::isReferenceBenchmark($unit, $val, $before, $after)) {
+                    continue;
+                }
+                $items[] = ['unit' => $unit, 'value' => $val];
+            }
+        }
+
+        if (preg_match_all('/(?<![A-Za-z])(tps|mspt)(?![A-Za-z])\s*(?:[:：=为约达]|是)\s*(\d+(?:\.\d+)?)/iu', $scrubbed, $matches, PREG_SET_ORDER) > 0) {
+            foreach ($matches as $m) {
+                $unit = strtolower($m[1]) === 'tps' ? 'tps' : 'ms';
+                $items[] = ['unit' => $unit, 'value' => (float) $m[2]];
+            }
+        }
+
+        return $items;
+    }
+
+    /**
+     * 仅在比较或阈值语境下放行 Minecraft 常见基准常数，防止 AI 编造虚构实测数值绕过核验。
+     *
+     * @param 'ms'|'%'|'tps' $unit
+     */
+    private static function isReferenceBenchmark(string $unit, float $value, string $before, string $after): bool
+    {
+        $isKnownBenchmark = false;
+        foreach (self::BENCHMARK_VALUES[$unit] ?? [] as $bench) {
+            if (abs($value - $bench) < 1e-6) {
+                $isKnownBenchmark = true;
+                break;
+            }
+        }
+        if (!$isKnownBenchmark) {
+            return false;
+        }
+
+        if (preg_match('/(?:超过|超出|高于|大于|突破|远超|低于|小于|不足|不到|控制在|保持在|维持在|接近|逼近|达到|不得超过|不超过|不低于|至少|最多|>=|<=|>|<)[^\p{P}\n]{0,6}\s*$/u', $before) === 1) {
+            return true;
+        }
+
+        if (preg_match('/^\s*(?:的)?\s*(?:以内|以下|以上|预算|红线|阈值|标准|限制|基准|警戒|卡顿|tick|刻)/iu', $after) === 1) {
+            return true;
+        }
+
+        return false;
     }
 
     /**
