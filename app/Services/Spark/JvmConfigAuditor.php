@@ -103,36 +103,6 @@ final class JvmConfigAuditor
         $xmxMB = $xmxBytes !== null ? SparkNormalizer::bytesToMB($xmxBytes) : null;
         $gcStrategy = $gcFlags !== [] ? implode('+', array_unique($gcFlags)) : 'default';
 
-        if ($xmsBytes !== null && $xmxBytes !== null && $xmsBytes !== $xmxBytes) {
-            $checks[] = $this->makeCheck(
-                'jvm-xms-xmx-mismatch',
-                'jvm',
-                'vmArgs',
-                '-Xms / -Xmx',
-                "-Xms{$xmsMB}MB / -Xmx{$xmxMB}MB",
-                '-Xms 与 -Xmx 保持一致',
-                'warn',
-                'low',
-                'JVM 初始堆(-Xms)与最大堆(-Xmx)不一致',
-                '堆大小运行期动态扩容会触发额外 Full/Mixed GC 抖动。',
-                '建议将 -Xms 与 -Xmx 设为相同值（例如同时设为 8G）。'
-            );
-        } elseif ($xmsBytes !== null && $xmxBytes !== null) {
-            $checks[] = $this->makeCheck(
-                'jvm-xms-xmx-aligned',
-                'jvm',
-                'vmArgs',
-                '-Xms / -Xmx',
-                "-Xms{$xmsMB}MB / -Xmx{$xmxMB}MB",
-                '保持一致',
-                'ok',
-                'normal',
-                'JVM 初始堆与最大堆已对齐',
-                '堆内存已提前预留，减少运行期扩缩容引发的 GC 停顿。',
-                '继续保持当前对齐配置。'
-            );
-        }
-
         $physicalTotal = $systemStats['memory']['physical']['total'] ?? null;
         if (is_int($physicalTotal) && $physicalTotal > 0 && $xmxBytes !== null) {
             $physMB = SparkNormalizer::bytesToMB($physicalTotal);
